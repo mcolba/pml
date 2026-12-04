@@ -16,5 +16,5 @@ pyparsing==3.2.5
 ipykernel==7.1.0
 PyYAML==6.0.3
 
--e C:\dev\git\phd\third_party\jaeckel
--e C:\dev\git\phd
+-e ${DEV}/git/phd/third_party/jaeckel
+-e ${DEV}/git/phd
