@@ -16,8 +16,8 @@ from numpy.typing import ArrayLike, NDArray
 from torch.utils.data import DataLoader, TensorDataset
 
 if TYPE_CHECKING:
-    from vol_risk.vol_dynamics.vgsi_engine import VGSIEngineConfig
-    from vol_risk.vol_dynamics.vgsi_market import MarketSnapshot
+    from vol_risk.vol_sim.vgsi_engine import VGSIEngineConfig
+    from vol_risk.vol_sim.vgsi_market import MarketSnapshot
 
 FloatArray = NDArray[np.float64]
 
@@ -167,13 +167,13 @@ class VGSIPath:
     def _engine_config(self) -> VGSIEngineConfig:
         from vol_risk.models.vg_base import VGParams
         from vol_risk.models.vg_term import AdditiveVGScaling
-        from vol_risk.vol_dynamics.vgsi_engine import (
+        from vol_risk.vol_sim.vgsi_engine import (
             FactorConfig,
             VGSIEngineConfig,
             var_params_from_settings,
         )
-        from vol_risk.vol_dynamics.vgsi_fft_config import vgsi_fft_from_settings
-        from vol_risk.vol_dynamics.vgsi_shocks import ResidualDependenceConfig
+        from vol_risk.vol_sim.vgsi_fft import vgsi_fft_from_settings
+        from vol_risk.vol_sim.vgsi_shocks import ResidualDependenceConfig
         from vol_risk.vol_surface.moneyness import MoneynessGrid
 
         def factor(settings: dict[str, Any]) -> FactorConfig:
@@ -216,7 +216,7 @@ class VGSIPath:
             or not 0 <= origin < len(self.times)
         ):
             raise ValueError("origin must index a date in the loaded path")
-        from vol_risk.vol_dynamics.vgsi_market import MarketSnapshot
+        from vol_risk.vol_sim.vgsi_market import MarketSnapshot
 
         return MarketSnapshot(
             time=float(self.times[origin]),

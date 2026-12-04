@@ -478,7 +478,7 @@ def observable_current_iv(path: VGSIPath, origin: int) -> np.ndarray:
 
 def oracle_continuation(path: VGSIPath, origin: int, count: int, seed: int) -> Any:
     """Draw physical-measure one-day outcomes from the archived full DGP state."""
-    from vol_risk.vol_dynamics.vgsi_market import simulate_continuation
+    from vol_risk.vol_sim.vgsi_market import simulate_continuation
 
     return simulate_continuation(
         path.engine_config(),
@@ -493,7 +493,7 @@ def oracle_surface_scenarios(
     path: VGSIPath, continuation: Any, count: int, chunk_size: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return true-DGP absolute spots and IV nodes for a scenario subset."""
-    from vol_risk.vol_dynamics.vgsi_surfaces import price_surface_batch
+    from vol_risk.vol_sim.vgsi_surfaces import price_surface_batch
 
     if (
         isinstance(count, bool)
@@ -560,7 +560,7 @@ def oracle_initial_value(
     path: VGSIPath, origin: int, portfolio: Portfolio, chunk_size: int
 ) -> float:
     """Mark today's fixed portfolio with the same direct pricer used at the horizon."""
-    from vol_risk.vol_dynamics.vgsi_market import ContinuationResult
+    from vol_risk.vol_sim.vgsi_market import ContinuationResult
 
     snapshot = path.snapshot(origin)
     if snapshot.time < path.dt:

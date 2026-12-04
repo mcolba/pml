@@ -9,8 +9,8 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.special import gammaincinv
 
 if TYPE_CHECKING:
-    from vol_risk.vol_dynamics.vgsi_engine import VGSIEngineConfig
-    from vol_risk.vol_dynamics.vgsi_market import ContinuationResult
+    from vol_risk.vol_sim.vgsi_engine import VGSIEngineConfig
+    from vol_risk.vol_sim.vgsi_market import ContinuationResult
 
     from src.data.vgsi import VGSIPath
 
@@ -70,8 +70,8 @@ def transport_vgsi_spot_innovations(
         generated from the same iid Gaussian rows.
     """
     from vol_risk.models.vg_base import vg_cumulant
-    from vol_risk.vol_dynamics.var import compose
-    from vol_risk.vol_dynamics.vgsi_engine import factor_laws
+    from vol_risk.vol_sim.var import compose
+    from vol_risk.vol_sim.vgsi_engine import factor_laws
 
     independent = np.asarray(gaussian_iid, dtype=float)
     uniforms = np.asarray(vg_clock_uniform, dtype=float)
@@ -195,9 +195,9 @@ def transport_vgsi_continuation(
         primitives and whose states are joint replay or conditional DGP draws.
     """
     from scipy.stats import invgauss
-    from vol_risk.vol_dynamics.vgsi_engine import _market_var, decode_state
-    from vol_risk.vol_dynamics.vgsi_market import ContinuationResult
-    from vol_risk.vol_dynamics.vgsi_shocks import apply_residual_v0_scale
+    from vol_risk.vol_sim.vgsi_engine import _market_var, decode_state
+    from vol_risk.vol_sim.vgsi_market import ContinuationResult
+    from vol_risk.vol_sim.vgsi_shocks import apply_residual_v0_scale
 
     if path.gaussian_iid is None or path.vg_clock_uniform is None:
         raise ValueError(
