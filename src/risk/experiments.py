@@ -23,6 +23,7 @@ import torch
 import yaml
 from scipy.spatial.distance import pdist
 from scipy.stats import rankdata
+from tqdm import tqdm
 
 from src.data.vgsi import (
     VOLATILITY_CONDITION_METHODS,
@@ -1087,7 +1088,12 @@ def run_experiment(
     )
     sampling = config["sampling"]
     common_spot_mode = not config["independent_dgp_spot_law"]
-    for path_id in path_ids:
+    for path_id in tqdm(
+        path_ids,
+        desc=f"Running {experiment}",
+        unit="path",
+        dynamic_ncols=True,
+    ):
         simulation = load_vgsi_simulation(directory, path_id)
         training_path = simulation.training
         path = simulation.testing
