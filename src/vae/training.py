@@ -206,7 +206,7 @@ class TrainingConfig:
     Training uses patience stopping by default. ``stop_rule.max_epochs`` counts
     epochs after beta annealing; use ``FixedStopping`` for a fixed post-annealing
     run. Custom beta schedules and stopping rules may prevent JSON serialization
-    of this config.
+    of this config. ``log_every`` enables periodic INFO progress; zero disables it.
     """
 
     stop_rule: StoppingRule = field(default_factory=PatienceStopping)
@@ -216,8 +216,17 @@ class TrainingConfig:
     num_particles: int = 1
     seed: int | None = None
     jit: bool = False
+    log_every: int = 0
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.log_every, bool)
+            or not isinstance(self.log_every, int)
+            or self.log_every < 0
+        ):
+            raise ValueError(
+                "log_every must be a nonnegative integer (zero disables progress)"
+            )
         annealing_epochs = getattr(self.beta_schedule, "annealing_epochs", 0)
         warmup_epochs = getattr(self.stop_rule, "warmup_epochs", 0)
         max_epochs = self.stop_rule.max_epochs
@@ -548,6 +557,7 @@ def train_svi(
             )
             history.append(metrics)
 
+            status = TrainingStatus.IN_PROGRESS
             if epoch >= annealing_epochs:
                 if val_loss < best_loss:
                     best_loss = val_loss
@@ -556,8 +566,31 @@ def train_svi(
                         best_state = copy.deepcopy(module.state_dict())
 
                 status, state = stop_rule.update(metrics, state)
-                if status != TrainingStatus.IN_PROGRESS:
-                    break
+
+            if config.log_every and (
+                epoch == 1
+                or epoch % config.log_every == 0
+                or epoch == annealing_epochs
+                or status != TrainingStatus.IN_PROGRESS
+            ):
+                log.info(
+                    "Epoch %d/%d: beta=%.3f, train loss=%.3f, "
+                    "validation loss=%.3f (beta=%.3f, reconstruction=%.3f, KL=%.3f), "
+                    "observations=%d/%d train/validation, elapsed=%.1fs",
+                    epoch,
+                    total_epochs,
+                    beta,
+                    train_loss,
+                    val_loss,
+                    config.validation_beta,
+                    val_recon,
+                    val_kl,
+                    train_count,
+                    val_count,
+                    metrics.elapsed_seconds,
+                )
+            if status != TrainingStatus.IN_PROGRESS:
+                break
 
         if best_state is not None:
             module.load_state_dict(best_state)

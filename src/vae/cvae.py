@@ -258,6 +258,147 @@ class CVAE(nn.Module):
         x_loc, _ = self.decoder(z_loc, c2)
         return x_loc
 
+    @torch.no_grad()
+    def sample(
+        self,
+        conditions: torch.Tensor,
+        n_samples: int = 1,
+        *,
+        seed: int | None = None,
+    ) -> torch.Tensor:
+        """Draw prior-predictive observations shaped ``(batch, samples, x_dim)``.
+
+        The sampler draws both the conditional latent and decoder observation
+        noise. A seed uses a local generator and therefore leaves global random
+        state unchanged.
+        """
+        if (
+            isinstance(n_samples, bool)
+            or not isinstance(n_samples, int)
+            or n_samples < 1
+        ):
+            raise ValueError("n_samples must be a positive integer")
+        if seed is not None and (
+            isinstance(seed, bool) or not isinstance(seed, int) or seed < 0
+        ):
+            raise ValueError("seed must be a nonnegative integer or None")
+        parameter = next(self.parameters())
+        if (
+            conditions.ndim != 2
+            or conditions.shape[0] == 0
+            or conditions.shape[1] != self.c_dim
+        ):
+            raise ValueError("conditions must have shape (batch, c_dim)")
+        if conditions.dtype != parameter.dtype or conditions.device != parameter.device:
+            raise ValueError("conditions must match the model dtype and device")
+        if not torch.isfinite(conditions).all():
+            raise ValueError("conditions must contain only finite values")
+
+        batch = conditions.shape[0]
+        expanded = (
+            conditions[:, None, :]
+            .expand(batch, n_samples, self.c_dim)
+            .reshape(batch * n_samples, self.c_dim)
+        )
+        generator = None
+        if seed is not None:
+            generator = torch.Generator(device=conditions.device).manual_seed(seed)
+
+        z_loc, z_scale = self.prior_network(expanded)
+        z_noise = torch.randn(
+            z_loc.shape,
+            generator=generator,
+            device=z_loc.device,
+            dtype=z_loc.dtype,
+        )
+        x_loc, x_scale = self.decoder(z_loc + z_scale * z_noise, expanded)
+        x_noise = torch.randn(
+            x_loc.shape,
+            generator=generator,
+            device=x_loc.device,
+            dtype=x_loc.dtype,
+        )
+        samples = (x_loc + x_scale * x_noise).reshape(batch, n_samples, self.x_dim)
+        if not torch.isfinite(samples).all():
+            raise FloatingPointError(
+                "prior-predictive samples contain nonfinite values"
+            )
+        return samples
+
+
+class IndexNameCVAECascade(nn.Module):
+    """Generate index IV shocks before conditionally generating name shocks.
+
+    The index CVAE consumes conditions shaped ``(B, c_dim)``. The pooled name
+    CVAE consumes each name's own condition concatenated with the sampled index
+    IV shock, so its condition width is ``c_dim + x_dim``.
+    """
+
+    def __init__(
+        self,
+        x_dim: int,
+        c_dim: int,
+        index_z_dim: int,
+        name_z_dim: int,
+        hidden_dim: Sequence[int] = (64, 64),
+        use_cuda: bool = False,
+    ) -> None:
+        super().__init__()
+        self.x_dim = x_dim
+        self.c_dim = c_dim
+        self.index = CVAE(x_dim, c_dim, index_z_dim, hidden_dim, use_cuda)
+        self.name = CVAE(
+            x_dim,
+            c_dim + x_dim,
+            name_z_dim,
+            hidden_dim,
+            use_cuda,
+        )
+
+    @torch.no_grad()
+    def sample(
+        self,
+        index_conditions: torch.Tensor,
+        name_conditions: torch.Tensor,
+        n_samples: int = 1,
+        *,
+        seed: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draw coupled index/name shocks from observable conditions.
+
+        Args:
+            index_conditions: Index conditions shaped ``(B, c_dim)``.
+            name_conditions: Name-specific conditions shaped ``(B, N, c_dim)``.
+            n_samples: Number of joint scenarios per batch row.
+            seed: Optional local random seed.
+
+        Returns:
+            Index shocks shaped ``(B, S, x_dim)`` and name shocks shaped
+            ``(B, S, N, x_dim)``. Every name in a joint scenario receives the
+            exact sampled index shock returned for that scenario.
+        """
+        if (
+            name_conditions.ndim != 3
+            or name_conditions.shape[0] != index_conditions.shape[0]
+            or name_conditions.shape[1] == 0
+            or name_conditions.shape[2] != self.c_dim
+        ):
+            raise ValueError("name_conditions must have shape (batch, names, c_dim)")
+        index = self.index.sample(index_conditions, n_samples, seed=seed)
+        batch, samples, names = (
+            index.shape[0],
+            index.shape[1],
+            name_conditions.shape[1],
+        )
+        own = name_conditions[:, None, :, :].expand(batch, samples, names, self.c_dim)
+        shared_index = index[:, :, None, :].expand(batch, samples, names, self.x_dim)
+        augmented = torch.cat((own, shared_index), dim=-1).reshape(
+            batch * samples * names, self.c_dim + self.x_dim
+        )
+        name_seed = None if seed is None else seed + 1
+        generated = self.name.sample(augmented, 1, seed=name_seed)[:, 0]
+        return index, generated.reshape(batch, samples, names, self.x_dim)
+
 
 class CVAEVolClustering(nn.Module):
     """Fit a conditional VAE with FiLM-style decoder scaling.

@@ -558,39 +558,56 @@ def _normalise_paired_splits(
 
 
 class DateBatchedHierarchicalDataset(Dataset):
-    """Yields ``(x1, x2_padded, c2_padded, child_mask)`` per date.
+    """Yields ``(x1, x2_padded, c1, c2_padded, child_mask)`` per date.
 
     Parameters
     ----------
     x1 : ndarray (D, x1_dim)           one index observation per date
     x2 : ndarray (D, N_max, x2_dim)    padded child surfaces
+    c1 : ndarray (D, c1_dim)           parent conditioning; width may be zero
     c2 : ndarray (D, N_max, c2_dim)    padded child conditioning
     child_mask : ndarray (D, N_max)     1.0 where child exists, 0.0 otherwise
     """
 
-    def __init__(self, x1, x2, c2, child_mask):
+    def __init__(self, x1, x2, c1, c2, child_mask):
         self.x1 = torch.as_tensor(x1, dtype=torch.float32)
         self.x2 = torch.as_tensor(x2, dtype=torch.float32)
+        if c1 is None:
+            c1 = np.empty((len(self.x1), 0), dtype=np.float32)
+        self.c1 = torch.as_tensor(c1, dtype=torch.float32)
         self.c2 = torch.as_tensor(c2, dtype=torch.float32)
         self.child_mask = torch.as_tensor(child_mask, dtype=torch.float32)
+        if self.c1.ndim != 2 or self.c1.shape[0] != len(self.x1):
+            raise ValueError("c1 must have shape (D, c1_dim)")
 
     def __len__(self):
         return len(self.x1)
 
     def __getitem__(self, idx):
-        return self.x1[idx], self.x2[idx], self.c2[idx], self.child_mask[idx]
+        return (
+            self.x1[idx],
+            self.x2[idx],
+            self.c1[idx],
+            self.c2[idx],
+            self.child_mask[idx],
+        )
 
 
-def _flat_to_date_batched(x1, x2, c2, dates):
-    """Group flat (x1, x2, c2) pairs by date and pad children.
+def _flat_to_date_batched(x1, x2, c1, c2, dates):
+    """Group flat (x1, x2, c1, c2) pairs by date and pad children.
 
-    Returns (x1_out, x2_out, c2_out, mask_out) arrays suitable for
+    Returns (x1_out, x2_out, c1_out, c2_out, mask_out) arrays suitable for
     :class:`DateBatchedHierarchicalDataset`.
     """
+    if not len(x1) or any(len(values) != len(x1) for values in (x2, c1, c2, dates)):
+        raise ValueError("flat hierarchical arrays must have matching nonempty rows")
+    if x1.ndim != 2 or x2.ndim != 2 or c1.ndim != 2 or c2.ndim != 2:
+        raise ValueError("flat hierarchical features must be two-dimensional")
     unique_dates, date_idx = np.unique(dates, return_inverse=True)
     D = len(unique_dates)
     x1_dim = x1.shape[1]
     x2_dim = x2.shape[1]
+    c1_dim = c1.shape[1]
     c2_dim = c2.shape[1] if c2.ndim == 2 else 0
 
     children_per_date = np.bincount(date_idx, minlength=D)
@@ -598,13 +615,21 @@ def _flat_to_date_batched(x1, x2, c2, dates):
 
     x1_out = np.zeros((D, x1_dim))
     x2_out = np.zeros((D, N_max, x2_dim))
+    c1_out = np.zeros((D, c1_dim))
     c2_out = np.zeros((D, N_max, max(c2_dim, 0)))
     mask_out = np.zeros((D, N_max))
 
     child_counters = np.zeros(D, dtype=int)
     for k in range(len(x1)):
         d = date_idx[k]
-        x1_out[d] = x1[k]  # same for all children on the same date
+        if child_counters[d]:
+            if not np.array_equal(x1_out[d], x1[k]):
+                raise ValueError("x1 must be identical for every child on a date")
+            if not np.array_equal(c1_out[d], c1[k]):
+                raise ValueError("c1 must be identical for every child on a date")
+        else:
+            x1_out[d] = x1[k]
+            c1_out[d] = c1[k]
         n = child_counters[d]
         x2_out[d, n] = x2[k]
         if c2_dim > 0:
@@ -612,7 +637,7 @@ def _flat_to_date_batched(x1, x2, c2, dates):
         mask_out[d, n] = 1.0
         child_counters[d] += 1
 
-    return x1_out, x2_out, c2_out, mask_out
+    return x1_out, x2_out, c1_out, c2_out, mask_out
 
 
 # ---------------------------------------------------------------------------
@@ -816,6 +841,8 @@ def make_datebatched_loaders(
     flat_loaders: dict,
     processed: dict,
     batch_size: int = 16,
+    *,
+    use_parent_condition: bool = True,
 ) -> dict:
     """Convert flat-pair HVAE loaders to date-batched format for ``hvae.py``.
 
@@ -824,25 +851,36 @@ def make_datebatched_loaders(
     flat_loaders : dict returned by :func:`load_iv_data_hvae`
     processed    : dict returned by :func:`load_iv_data_hvae` (with metadata)
     batch_size   : int  (number of *dates* per batch)
+    use_parent_condition : bool
+        Include the real parent condition ``c1`` by default. Set to ``False``
+        only for the legacy unconditional-parent model; the returned ``c1``
+        then has shape ``(B, 0)``.
 
     Returns
     -------
     dict  {"train": DataLoader, "test": DataLoader}
-          each batch yields ``(x1, x2, c2, child_mask)`` with shapes
-          ``(B, x1_dim)``, ``(B, N_max, x2_dim)``, ``(B, N_max, c2_dim)``,
-          ``(B, N_max)``.
+          each batch yields ``(x1, x2, c1, c2, child_mask)`` with shapes
+          ``(B, x1_dim)``, ``(B, N_max, x2_dim)``, ``(B, c1_dim)``,
+          ``(B, N_max, c2_dim)``, and ``(B, N_max)``.
     """
+    if not isinstance(use_parent_condition, bool):
+        raise ValueError("use_parent_condition must be a boolean")
     out = {}
     for mode in ("train", "test"):
         ds = flat_loaders[mode].dataset
         x1 = ds.x1.numpy()
         x2 = ds.x2.numpy()
+        c1 = ds.c1.numpy()
+        if not use_parent_condition:
+            c1 = np.empty((len(x1), 0), dtype=x1.dtype)
         c2 = ds.c2.numpy()
         dates_key = "train_dates" if mode == "train" else "dates"
         dates = processed[dates_key]
-        x1_db, x2_db, c2_db, mask_db = _flat_to_date_batched(x1, x2, c2, dates)
+        x1_db, x2_db, c1_db, c2_db, mask_db = _flat_to_date_batched(
+            x1, x2, c1, c2, dates
+        )
         out[mode] = DataLoader(
-            DateBatchedHierarchicalDataset(x1_db, x2_db, c2_db, mask_db),
+            DateBatchedHierarchicalDataset(x1_db, x2_db, c1_db, c2_db, mask_db),
             batch_size=batch_size,
             shuffle=(mode == "train"),
         )
