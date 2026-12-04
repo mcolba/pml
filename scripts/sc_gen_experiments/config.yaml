@@ -1,0 +1,52 @@
+# Paths are relative to this file. Use --smoke for a small pipeline check.
+calibration_run: baseline_dgp_spot       # parent folder; each run gets a UTC timestamp subfolder
+data_directory: ../../../phd/data/derived/vgsi_market_data  # parent of data runs
+data_run_id: main                                           # generator run.run_id subfolder
+output_directory: ../../results/scenario_generation
+var_spot_law: vgsi_innovation_transport  # fhs, fhs_ot, or vgsi_innovation_transport
+independent_dgp_spot_law: false  # false shares transported spots everywhere; true uses direct-DGP spots
+path_ids: null
+seed: 2026
+validation_fraction: 0.15        # chronological share after volatility warm-up
+# Lookbacks for the rolling volatility conditions and the common warm-up.
+rv_windows: [5, 21, 63]
+forecast_count: 1                # one forecast at each testing path's terminal state
+forecast_stride: 1               # compatibility key; terminal experiments require one
+batch_size: 64
+device: cpu
+
+hvae:
+  volatility_condition: bipower_variation  # bipower_variation, ewma_volatility, or realised_volatility
+  ewma_decay: 0.94                         # used only by ewma_volatility
+  z1_dim: 8
+  z2_dim: 8
+  hidden_dim: [256, 256]
+  learning_rate: 0.001
+  max_epochs: 500
+  patience: 30
+  beta_start: 0.0               # epoch-zero value; first epoch advances the ramp
+  beta_target: 1.0              # KL weight after annealing
+  annealing_epochs: 100
+  validation_beta: 1.0          # fixed-beta training monitor for checkpoint selection
+
+pca:
+  n_components: 8               # IV factors; spot returns remain separate
+  ewma_decay: 0.94
+
+sampling:
+  model_samples: 5_000              # DGP benchmark budget; smoke deterministically subsets history
+  oracle_samples: 5_000
+  density_samples: 5_000
+  projections: 128
+  pricing_chunk_size: 32
+
+portfolio:
+  type: surface_risk_suite
+  tenor: 0.25
+  calendar_short_tenor: 0.08333333333333333
+  calendar_tenor: 1.0
+  wing_lkft: 0.4
+  vega_basis: relative           # absolute (IV-level) or relative (log-IV) vega offset
+  bounds: flat                  # clamp interpolation coordinates at grid edges
+
+confidence: [0.95, 0.99]
