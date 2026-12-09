@@ -16,8 +16,9 @@ batch_size: 64
 device: cpu
 
 hvae:
-  volatility_condition: bipower_variation  # bipower_variation, ewma_volatility, or realised_volatility
-  ewma_decay: 0.94                         # used only by ewma_volatility
+  # bipower_variation, ewma_volatility (challengers.ewma_decay), garch_volatility
+  # (log one-step GARCH(1,1) vol, QMLE on the training archive), or realised_volatility
+  volatility_condition: bipower_variation
   z1_dim: 8
   z2_dim: 8
   hidden_dim: [256, 256]
@@ -29,9 +30,11 @@ hvae:
   annealing_epochs: 100
   validation_beta: 1.0          # fixed-beta training monitor for checkpoint selection
 
-pca:
-  n_components: 8               # IV factors; spot returns remain separate
-  ewma_decay: 0.94
+challengers:                    # PCA-HS/FHS; fitted on the full training archive
+  fhs_method: ewma              # ewma, or garch: GARCH(1,1) per score by Gaussian QMLE
+  ewma_decay: 0.94              # EWMA FHS decay; also used by hvae ewma_volatility
+  pca:
+    n_components: 8             # IV factors; spot returns remain separate
 
 sampling:
   model_samples: 5_000              # DGP benchmark budget; smoke deterministically subsets history

@@ -31,6 +31,7 @@ from src.data.vgsi import (
     VGSIData,
     VGSIFeatures,
     VGSIPath,
+    fit_spot_garch,
     load_vgsi_simulation,
     make_cvae_cascade_loaders,
     make_features,
@@ -39,6 +40,7 @@ from src.data.vgsi import (
     terminal_condition,
 )
 from src.distribution_metrics import maximum_mean_discrepancy, sliced_wasserstein
+from src.garch import GARCH11
 from src.risk.arbitrage import (
     CONSTRAINT_FAMILIES,
     CohenArbitrageDiagnostics,
@@ -78,8 +80,9 @@ DEFAULT_CONFIG = (
 )
 ARBITRAGE_TOLERANCE = 1e-10
 NORMALIZED_SPOT = 100.0
-SCENARIO_PROTOCOL = "deterministic_joint_test_history_v5"
+SCENARIO_PROTOCOL = "deterministic_joint_test_history_v6"
 NEURAL_METHODS = ("HVAE_HIST", "HVAE_DGP", "CVAE_HIST")
+FHS_METHODS = ("ewma", "garch")
 
 
 def configure_logging() -> None:
@@ -104,8 +107,8 @@ def load_config(
     with source.open(encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
     sections = {
-        "hvae": "z1_dim z2_dim hidden_dim learning_rate max_epochs patience beta_start beta_target annealing_epochs validation_beta volatility_condition ewma_decay",
-        "pca": "n_components ewma_decay",
+        "hvae": "z1_dim z2_dim hidden_dim learning_rate max_epochs patience beta_start beta_target annealing_epochs validation_beta volatility_condition",
+        "challengers": "fhs_method ewma_decay pca",
         "sampling": "model_samples oracle_samples density_samples projections pricing_chunk_size",
         "portfolio": "type tenor calendar_short_tenor calendar_tenor wing_lkft vega_basis bounds",
     }
@@ -118,6 +121,7 @@ def load_config(
     )
     for section, keys in sections.items():
         _check_keys(config[section], keys)
+    _check_keys(config["challengers"]["pca"], "n_components")
     for key in ("data_run_id", "calibration_run"):
         value = config[key]
         path = Path(value) if isinstance(value, str) else None
@@ -259,13 +263,6 @@ def load_config(
     if model["volatility_condition"] not in VOLATILITY_CONDITION_METHODS:
         choices = ", ".join(repr(value) for value in VOLATILITY_CONDITION_METHODS)
         raise ValueError(f"hvae.volatility_condition must be one of {choices}")
-    if (
-        isinstance(model["ewma_decay"], bool)
-        or not isinstance(model["ewma_decay"], (int, float))
-        or not np.isfinite(model["ewma_decay"])
-        or not 0 < model["ewma_decay"] < 1
-    ):
-        raise ValueError("hvae.ewma_decay must lie strictly between zero and one")
     for key in ("z1_dim", "z2_dim", "max_epochs", "patience"):
         _positive_integer(model[key], key)
     widths = model["hidden_dim"]
@@ -295,9 +292,21 @@ def load_config(
         ):
             bound = "nonnegative" if key == "beta_start" else "positive"
             raise ValueError(f"{key} must be finite and {bound}")
-    _positive_integer(config["pca"]["n_components"], "n_components")
-    if not 0 < config["pca"]["ewma_decay"] < 1:
-        raise ValueError("ewma_decay must lie strictly between zero and one")
+    challengers = config["challengers"]
+    _positive_integer(challengers["pca"]["n_components"], "n_components")
+    if challengers["fhs_method"] not in FHS_METHODS:
+        choices = ", ".join(repr(value) for value in FHS_METHODS)
+        raise ValueError(f"challengers.fhs_method must be one of {choices}")
+    decay = challengers["ewma_decay"]
+    if (
+        isinstance(decay, bool)
+        or not isinstance(decay, (int, float))
+        or not np.isfinite(decay)
+        or not 0 < decay < 1
+    ):
+        raise ValueError(
+            "challengers.ewma_decay must lie strictly between zero and one"
+        )
     torch.device(config["device"])
     ids = config["path_ids"]
     if ids is not None and (
@@ -915,14 +924,42 @@ def _historical_scenario_indices(
     return indices
 
 
+def _volatility_settings(
+    config: dict[str, Any], training_path: VGSIPath
+) -> dict[str, Any]:
+    """Return HVAE volatility-condition keywords shared with the FHS challenger.
+
+    EWMA conditions use the challenger decay. GARCH conditions use a per-asset
+    GARCH(1,1) calibrated by QMLE on every spot return of the training archive,
+    the same sample and model as the GARCH-FHS spot columns.
+    """
+    method = config["hvae"]["volatility_condition"]
+    return {
+        "volatility_method": method,
+        "ewma_decay": config["challengers"]["ewma_decay"],
+        "garch": (
+            fit_spot_garch(training_path) if method == "garch_volatility" else None
+        ),
+    }
+
+
+def _fhs_options(config: dict[str, Any]) -> dict[str, Any]:
+    """Return :class:`PCAHistoricalSimulation` keywords for the configured FHS."""
+    challengers = config["challengers"]
+    if challengers["fhs_method"] == "garch":
+        return {"garch": True}
+    return {"decay": challengers["ewma_decay"]}
+
+
 def _experiment_features(
     path: VGSIPath,
     rv_windows: Sequence[int],
     volatility_method: str = "bipower_variation",
     ewma_decay: float = 0.94,
+    garch: GARCH11 | None = None,
 ) -> tuple[VGSIFeatures, VGSIFeatures]:
     """Return full shocks and the IV-change target with observable conditions."""
-    if volatility_method == "bipower_variation" and ewma_decay == 0.94:
+    if volatility_method == "bipower_variation" and ewma_decay == 0.94 and garch is None:
         raw = make_features(path, rv_windows)
     else:
         raw = make_features(
@@ -930,6 +967,7 @@ def _experiment_features(
             rv_windows,
             volatility_method=volatility_method,
             ewma_decay=ewma_decay,
+            garch=garch,
         )
     features = VGSIFeatures(
         raw.x[..., :-1],
@@ -1001,6 +1039,7 @@ def run_experiment(
     root = Path(__file__).resolve().parents[2]
     sources = [
         "src/data/vgsi.py",
+        "src/garch.py",
         "src/vae/cvae.py",
         "src/vae/hvae.py",
         "src/vae/utils/nn.py",
@@ -1102,11 +1141,9 @@ def run_experiment(
             raise NotImplementedError(
                 "experiment P&L currently requires zero dividends, as in the supplied archives"
             )
-        raw, features = _experiment_features(
-            training_path,
-            config["rv_windows"],
-            config["hvae"]["volatility_condition"],
-            config["hvae"]["ewma_decay"],
+        volatility_settings = _volatility_settings(config, training_path)
+        _, features = _experiment_features(
+            training_path, config["rv_windows"], **volatility_settings
         )
         n_assets = features.x.shape[1]
         observed_names = n_assets - 2
@@ -1121,10 +1158,15 @@ def run_experiment(
             config["validation_fraction"],
             config["_pair_limit"],
         )
-        required = train_size + validation_size
-        if config["pca"]["n_components"] >= train_size:
+        # HS/FHS need no validation set: PCA, filter calibration and the filter
+        # state use every transition in the training archive.
+        training_archive_shocks = path_shocks(training_path)
+        if config["challengers"]["pca"]["n_components"] >= len(
+            training_archive_shocks
+        ):
             raise ValueError(
-                "pca.n_components must be smaller than the derived training size"
+                "challengers.pca.n_components must be smaller than the training "
+                "archive size"
             )
         seed = _seed(config["seed"], path_id, 0)
         data = make_loaders(
@@ -1137,18 +1179,14 @@ def run_experiment(
         )
         testing_shocks = path_shocks(path)
         testing_scenario_ids = np.arange(len(testing_shocks), dtype=np.int64)
-        historical_inputs: dict[
-            str, tuple[np.ndarray, np.ndarray, np.ndarray]
-        ] = {}
+        historical_inputs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         for proxy, asset in (("IDXPX", 0), ("SNPX", sibling_asset)):
-            training_shocks = _proxy_hidden_iv(raw.x, asset)
             proxy_inputs = (
-                training_shocks[: data.train_size],
-                training_shocks[data.train_size : required],
+                _proxy_hidden_iv(training_archive_shocks, asset),
                 _proxy_hidden_iv(testing_shocks, asset),
             )
             for label, values in zip(
-                ("fitting", "validation", "testing"), proxy_inputs, strict=True
+                ("training", "testing"), proxy_inputs, strict=True
             ):
                 _validate_historical_shocks(values, label=label, proxy=proxy)
             historical_inputs[proxy] = proxy_inputs
@@ -1206,20 +1244,17 @@ def run_experiment(
         challengers = {}
         scenario_pools = {}
         for proxy in ("IDXPX", "SNPX"):
-            fitting_shocks, validation_shocks, proxy_testing_shocks = (
-                historical_inputs[proxy]
-            )
-            for method, decay in (
-                ("HS", None),
-                ("FHS", config["pca"]["ewma_decay"]),
-            ):
+            training_shocks, proxy_testing_shocks = historical_inputs[proxy]
+            for method, options in (("HS", {}), ("FHS", _fhs_options(config))):
                 name = f"{method}_{proxy}"
                 challenger = PCAHistoricalSimulation(
-                    config["pca"]["n_components"], decay=decay
-                ).fit(fitting_shocks)
+                    config["challengers"]["pca"]["n_components"], **options
+                ).fit(training_shocks)
                 challengers[name] = challenger
+                # The filter state continues from the training archive's
+                # terminal row, which is the testing archive's first date.
                 scenario_pools[name] = challenger.scenario_pool(
-                    validation_shocks,
+                    training_shocks[:0],
                     proxy_testing_shocks,
                     scenario_ids=testing_scenario_ids,
                 )
@@ -1350,7 +1385,8 @@ def run_experiment(
             "historical_scenario_count": available_spot_scenarios,
             "evaluated_scenario_count": model_sample_count,
             "spot_fhs_history_count": available_spot_scenarios,
-            "terminal_mean_spot_ewma_variance": float(
+            "fhs_method": config["challengers"]["fhs_method"],
+            "terminal_mean_spot_fhs_variance": float(
                 np.mean(spot_scale**2 * terminal_spot_variance) / path.dt
             ),
             "training_sha256": training_hash,
@@ -1498,10 +1534,7 @@ def run_experiment(
                     "common DGP continuation must reproduce the selected spot rows"
                 )
         condition = terminal_condition(
-            path,
-            config["rv_windows"],
-            volatility_method=config["hvae"]["volatility_condition"],
-            ewma_decay=config["hvae"]["ewma_decay"],
+            path, config["rv_windows"], **volatility_settings
         )
         shocks["CVAE_HIST"] = _cvae_cascade_shocks(
             cascade,

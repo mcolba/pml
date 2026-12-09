@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from src.garch import GARCH11
+
 
 @dataclass(frozen=True)
 class HistoricalScenarioPool:
@@ -208,16 +210,24 @@ class FilteredHistoricalSpotSimulation:
 
 
 class PCAHistoricalSimulation:
-    """Build joint IV-factor and spot rows, optionally EWMA-filtered.
+    """Build joint IV-factor and spot rows, optionally volatility-filtered.
 
     PCA acts on train-standardized index/name IV changes only; spot returns
     remain explicit. Complete rows preserve IV/spot and cross-name dependence.
-    FHS filters both IV scores and spot shocks using their prior EWMA variance.
-    :meth:`scenario_pool` is the deterministic experiment interface; the legacy
-    :meth:`sample` method remains available for callers that explicitly resample.
+    FHS filters both IV scores and spot shocks by their prior variance from an
+    EWMA (``decay``) or a column-wise GARCH(1,1) calibrated by Gaussian QMLE on
+    the fitted scores (``garch=True``). :meth:`scenario_pool` is the
+    deterministic experiment interface; the legacy :meth:`sample` method remains
+    available for callers that explicitly resample.
     """
 
-    def __init__(self, n_components: int = 4, decay: float | None = None) -> None:
+    def __init__(
+        self,
+        n_components: int = 4,
+        decay: float | None = None,
+        *,
+        garch: bool = False,
+    ) -> None:
         if (
             isinstance(n_components, bool)
             or not isinstance(n_components, int)
@@ -226,8 +236,18 @@ class PCAHistoricalSimulation:
             raise ValueError("n_components must be a positive integer")
         if decay is not None and (not np.isfinite(decay) or not 0 < decay < 1):
             raise ValueError("decay must lie strictly between zero and one")
+        if not isinstance(garch, (bool, np.bool_)):
+            raise ValueError("garch must be boolean")
+        if garch and decay is not None:
+            raise ValueError("FHS uses either an EWMA decay or GARCH, not both")
         self.n_components = n_components
         self.decay = decay
+        self.garch = bool(garch)
+
+    @property
+    def filtered(self) -> bool:
+        """Return whether scores are volatility-filtered (FHS) rather than HS."""
+        return self.garch or self.decay is not None
 
     def fit(self, observations: ArrayLike) -> "PCAHistoricalSimulation":
         """Fit on ``(dates, assets, IV_nodes+1)`` training shocks; spot is last."""
@@ -258,13 +278,18 @@ class PCAHistoricalSimulation:
         self.scores_ = self._scores(x)
         self.variance_ = np.maximum(self.scores_.var(axis=0), 1e-12)
         self.residuals_ = self.scores_.copy()
-        if self.decay is not None:
-            for row, score in enumerate(self.scores_):
-                self.residuals_[row] = score / np.sqrt(self.variance_)
-                self.variance_ = (
-                    self.decay * self.variance_ + (1 - self.decay) * score**2
-                )
-                self.variance_ = np.maximum(self.variance_, 1e-12)
+        self.volatility_filter_: GARCH11 | None = None
+        if self.filtered:
+            self.volatility_filter_ = (
+                GARCH11.fit(self.scores_)
+                if self.garch
+                else GARCH11.ewma(self.decay, self.scores_)
+            )
+            variances = self.volatility_filter_.filter(self.scores_)
+            self.residuals_ = (
+                self.scores_ - self.volatility_filter_.mean
+            ) / np.sqrt(variances[:-1])
+            self.variance_ = variances[-1]
         return self
 
     def _scores(self, observations: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -306,12 +331,13 @@ class PCAHistoricalSimulation:
     ) -> HistoricalScenarioPool:
         """Return every testing-history scenario once in chronological order.
 
-        PCA loadings, normalization and the initial EWMA state are fixed by
-        :meth:`fit`. For FHS, ``validation`` advances the variance without
-        entering the pool. Each ``history`` score is divided by the variance
-        available before that row updates the filter, and every retained
-        residual is rescaled at the terminal variance. For unfiltered HS,
-        validation has no effect and every projected history row is returned.
+        PCA loadings, normalization, filter parameters and the initial
+        variance state are fixed by :meth:`fit`. For FHS, ``validation``
+        advances the variance without entering the pool. Each ``history`` score
+        is standardized by the variance available before that row updates the
+        filter, and every retained residual is rescaled at the terminal
+        variance. For unfiltered HS, validation has no effect and every
+        projected history row is returned.
 
         Args:
             validation: Warm-up shocks shaped ``(dates, assets, IV_nodes+1)``;
@@ -343,21 +369,17 @@ class PCAHistoricalSimulation:
 
         variance = self.variance_.copy()
         history_scores = self._scores(observed)
-        if self.decay is None:
+        if self.volatility_filter_ is None:
             residuals = history_scores.copy()
             terminal_scores = history_scores
         else:
+            volatility = self.volatility_filter_
             for score in self._scores(warmup):
-                variance = np.maximum(
-                    self.decay * variance + (1 - self.decay) * score**2, 1e-12
-                )
-            residuals = np.empty_like(history_scores)
-            for row, score in enumerate(history_scores):
-                residuals[row] = score / np.sqrt(variance)
-                variance = np.maximum(
-                    self.decay * variance + (1 - self.decay) * score**2, 1e-12
-                )
-            terminal_scores = residuals * np.sqrt(variance)
+                variance = volatility.update(variance, score)
+            variances = volatility.filter(history_scores, variance)
+            residuals = (history_scores - volatility.mean) / np.sqrt(variances[:-1])
+            variance = variances[-1]
+            terminal_scores = volatility.mean + residuals * np.sqrt(variance)
 
         return HistoricalScenarioPool(
             shocks=self._inverse_scores(terminal_scores),
@@ -410,11 +432,9 @@ class PCAHistoricalSimulation:
                 or not np.isfinite(past).all()
             ):
                 raise ValueError("history must match fitted observation features")
-            if self.decay is not None:
+            if self.volatility_filter_ is not None:
                 for score in self._scores(past):
-                    variance = np.maximum(
-                        self.decay * variance + (1 - self.decay) * score**2, 1e-12
-                    )
+                    variance = self.volatility_filter_.update(variance, score)
         generator = np.random.default_rng(seed)
         rows = (
             generator.integers(self.available_scenarios, size=n_samples)
@@ -424,6 +444,6 @@ class PCAHistoricalSimulation:
             )
         )
         scores = self.residuals_[rows]
-        if self.decay is not None:
-            scores = scores * np.sqrt(variance)
+        if self.volatility_filter_ is not None:
+            scores = self.volatility_filter_.mean + scores * np.sqrt(variance)
         return self._inverse_scores(scores)

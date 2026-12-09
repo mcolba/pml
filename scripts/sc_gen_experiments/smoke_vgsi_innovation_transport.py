@@ -12,8 +12,7 @@ from src.data.vgsi import load_vgsi_simulation, path_shocks
 from src.risk.challengers import PCAHistoricalSimulation
 from src.risk.experiments import (
     DEFAULT_CONFIG,
-    _chronological_split_sizes,
-    _experiment_features,
+    _fhs_options,
     _proxy_hidden_iv,
     load_config,
     oracle_continuation,
@@ -137,31 +136,20 @@ def run_smoke(
         raise RuntimeError("stored innovations do not exactly reconstruct spot returns")
 
     transported = transport_vgsi_spot_scenarios(testing)
-    raw, _ = _experiment_features(
-        training,
-        config["rv_windows"],
-        config["hvae"]["volatility_condition"],
-        config["hvae"]["ewma_decay"],
-    )
-    train_size, validation_size = _chronological_split_sizes(
-        len(raw.x), config["validation_fraction"]
-    )
-    required = train_size + validation_size
-    proxy_training = _proxy_hidden_iv(raw.x, 0)
+    challengers = config["challengers"]
+    proxy_training = _proxy_hidden_iv(path_shocks(training), 0)
     proxy_testing = _proxy_hidden_iv(path_shocks(testing), 0)
     fhs_model = PCAHistoricalSimulation(
-        config["pca"]["n_components"], decay=config["pca"]["ewma_decay"]
-    ).fit(proxy_training[:train_size])
-    fhs_pool = fhs_model.scenario_pool(
-        proxy_training[train_size:required], proxy_testing
-    )
+        challengers["pca"]["n_components"], **_fhs_options(config)
+    ).fit(proxy_training)
+    fhs_pool = fhs_model.scenario_pool(proxy_training[:0], proxy_testing)
 
     rows = _scenario_rows(len(transported), scenario_count)
     transported = transported[rows]
     fhs_spots = fhs_pool.shocks[rows, :, -1]
     historical_returns = historical_returns[rows]
     factors = fhs_pool.score_residuals[
-        rows, : config["pca"]["n_components"]
+        rows, : challengers["pca"]["n_components"]
     ]
     continuation = oracle_continuation(
         testing,

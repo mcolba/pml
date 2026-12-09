@@ -15,6 +15,8 @@ import torch
 from numpy.typing import ArrayLike, NDArray
 from torch.utils.data import DataLoader, TensorDataset
 
+from src.garch import GARCH11
+
 if TYPE_CHECKING:
     from vol_risk.vol_sim.vgsi_engine import VGSIEngineConfig
     from vol_risk.vol_sim.vgsi_market import MarketSnapshot
@@ -24,6 +26,7 @@ FloatArray = NDArray[np.float64]
 VOLATILITY_CONDITION_METHODS = (
     "bipower_variation",
     "ewma_volatility",
+    "garch_volatility",
     "realised_volatility",
 )
 
@@ -448,18 +451,39 @@ def bipower_condition(
     )
 
 
+def fit_spot_garch(path: VGSIPath) -> GARCH11:
+    """Calibrate one GARCH(1,1) per asset by QMLE on every archived spot return.
+
+    The constant mean is the sample mean. Gaussian QMLE is location/scale
+    equivariant, so the parameters match a GARCH fitted to the standardized
+    spot scores of the same archive, as used by the GARCH-FHS challenger.
+    """
+    return GARCH11.fit(np.diff(np.log(path.spots), axis=0))
+
+
 def _volatility_conditions(
     path: VGSIPath,
     origins: NDArray[np.int64],
     windows: tuple[int, ...],
     method: str,
     ewma_decay: float,
+    garch: GARCH11 | None = None,
 ) -> FloatArray:
     if method not in VOLATILITY_CONDITION_METHODS:
         choices = ", ".join(repr(value) for value in VOLATILITY_CONDITION_METHODS)
         raise ValueError(f"volatility condition method must be one of {choices}")
 
     returns = np.diff(np.log(path.spots), axis=0)
+    if method == "garch_volatility":
+        if not isinstance(garch, GARCH11) or garch.columns != returns.shape[1]:
+            raise ValueError(
+                "garch_volatility requires a fitted GARCH11 with one column per asset"
+            )
+        # Row t is the variance of returns[t] given returns before t, i.e. the
+        # one-step-ahead forecast available at forecast origin t.
+        variance = garch.filter(returns)
+        return 0.5 * np.log(variance[origins] / path.dt)[..., None]
+
     if method == "bipower_variation":
         adjacent_products = np.abs(returns[1:]) * np.abs(returns[:-1])
         estimates = [
@@ -507,13 +531,18 @@ def volatility_condition(
     *,
     method: str = "bipower_variation",
     ewma_decay: float = 0.94,
+    garch: GARCH11 | None = None,
 ) -> FloatArray:
     """Return a causal spot-volatility condition at one forecast origin.
 
     Rolling bipower variation and realised volatility return one feature per
     configured window. EWMA volatility returns one feature and uses
-    ``ewma_decay``. All estimates are annualized; the bipower estimate remains
-    a variance, while the realised and EWMA estimates are volatilities.
+    ``ewma_decay``. GARCH volatility returns one feature, the log annualized
+    one-step-ahead conditional volatility from filtering the path's spot
+    returns with the per-asset ``garch`` model started at its initial variance.
+    All estimates are annualized; the bipower estimate remains a variance, the
+    realised and EWMA estimates are volatilities and the GARCH estimate is a
+    log-volatility.
     """
     windows = _rv_windows(rv_windows)
     if (
@@ -529,6 +558,7 @@ def volatility_condition(
         windows,
         method,
         ewma_decay,
+        garch,
     )[0]
 
 
@@ -538,6 +568,7 @@ def terminal_condition(
     *,
     volatility_method: str = "bipower_variation",
     ewma_decay: float = 0.94,
+    garch: GARCH11 | None = None,
 ) -> FloatArray:
     """Return terminal log-IV, selected volatility condition, and spot placeholder."""
     current_log_iv = np.log(path.iv[-1]).reshape(path.spots.shape[1], -1)
@@ -547,6 +578,7 @@ def terminal_condition(
         rv_windows,
         method=volatility_method,
         ewma_decay=ewma_decay,
+        garch=garch,
     )
     return np.concatenate(
         (current_log_iv, volatility, np.zeros((*volatility.shape[:-1], 1))),
@@ -576,12 +608,14 @@ def make_features(
     *,
     volatility_method: str = "bipower_variation",
     ewma_decay: float = 0.94,
+    garch: GARCH11 | None = None,
 ) -> VGSIFeatures:
     """Pair next-day shocks with current log-IV and a causal volatility estimate.
 
     ``volatility_method`` selects rolling bipower variation, rolling realised
-    volatility, or causal EWMA volatility. ``rv_windows`` determines the
-    common warm-up and the rolling estimators' lookbacks. EWMA emits a single
+    volatility, causal EWMA volatility, or causal GARCH log-volatility using the
+    fitted per-asset ``garch`` model. ``rv_windows`` determines the common
+    warm-up and the rolling estimators' lookbacks. EWMA and GARCH emit a single
     condition feature regardless of the number of rolling windows.
     """
     windows = _rv_windows(rv_windows)
@@ -593,7 +627,7 @@ def make_features(
     log_iv = np.log(path.iv).reshape(len(path.times), path.spots.shape[1], -1)
     returns = np.diff(np.log(path.spots), axis=0)
     volatility = _volatility_conditions(
-        path, origins, windows, volatility_method, ewma_decay
+        path, origins, windows, volatility_method, ewma_decay, garch
     )
     return VGSIFeatures(
         x=np.concatenate(
