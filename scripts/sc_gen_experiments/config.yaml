@@ -5,6 +5,7 @@ data_run_id: main                                           # generator run.run_
 output_directory: ../../results/scenario_generation
 var_spot_law: vgsi_innovation_transport  # fhs, fhs_ot, or vgsi_innovation_transport
 independent_dgp_spot_law: false  # false shares transported spots everywhere; true uses direct-DGP spots
+include_cvae: false              # temporarily include the CVAE challenger in training and analysis
 path_ids: null
 seed: 2026
 validation_fraction: 0.15        # chronological share after volatility warm-up

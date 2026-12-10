@@ -80,8 +80,8 @@ DEFAULT_CONFIG = (
 )
 ARBITRAGE_TOLERANCE = 1e-10
 NORMALIZED_SPOT = 100.0
-SCENARIO_PROTOCOL = "deterministic_joint_test_history_v6"
-NEURAL_METHODS = ("HVAE_HIST", "HVAE_DGP", "CVAE_HIST")
+SCENARIO_PROTOCOL = "deterministic_joint_test_history_v7"
+NEURAL_METHODS = ("HVAE", "CVAE_HIST")
 FHS_METHODS = ("ewma", "garch")
 
 
@@ -115,7 +115,7 @@ def load_config(
     _check_keys(
         config,
         "data_directory data_run_id output_directory calibration_run var_spot_law "
-        "independent_dgp_spot_law path_ids seed validation_fraction rv_windows "
+        "independent_dgp_spot_law include_cvae path_ids seed validation_fraction rv_windows "
         "forecast_count forecast_stride batch_size device confidence "
         + " ".join(sections),
     )
@@ -155,6 +155,8 @@ def load_config(
     independent_dgp_spot_law = config["independent_dgp_spot_law"]
     if not isinstance(independent_dgp_spot_law, bool):
         raise ValueError("independent_dgp_spot_law must be true or false")
+    if not isinstance(config["include_cvae"], bool):
+        raise ValueError("include_cvae must be true or false")
     if not independent_dgp_spot_law and spot_law != "vgsi_innovation_transport":
         raise ValueError(
             "independent_dgp_spot_law=false requires "
@@ -319,6 +321,13 @@ def load_config(
             "path_ids must be null or a nonempty list of distinct nonnegative integers"
         )
     return config
+
+
+def _enabled_neural_methods(config: dict[str, Any]) -> tuple[str, ...]:
+    """Return neural scenario methods enabled by the experiment configuration."""
+    if config["include_cvae"]:
+        return NEURAL_METHODS
+    return ("HVAE",)
 
 
 def _positive_integer(value: Any, label: str) -> None:
@@ -1161,6 +1170,7 @@ def run_experiment(
     )
     sampling = config["sampling"]
     common_spot_mode = not config["independent_dgp_spot_law"]
+    neural_methods = _enabled_neural_methods(config)
     for path_id in tqdm(
         path_ids,
         desc=f"Running {experiment}",
@@ -1253,17 +1263,23 @@ def run_experiment(
         model = _fit_model(
             file, features, data, config, layout.training, seed, retrain
         )
-        cascade_data = make_cvae_cascade_loaders(
-            data, config["batch_size"], _seed(seed, 10)
-        )
-        cascade = _fit_cvae_cascade(
-            file, features, cascade_data, config, layout.training, seed, retrain
-        )
         hvae_checkpoint = layout.training / f"{file.stem}.pt"
-        cascade_checkpoint = layout.training / f"{file.stem}_cvae_cascade.pt"
         hvae_checkpoint_hash = _file_sha256(hvae_checkpoint)
-        cascade_checkpoint_hash = _file_sha256(cascade_checkpoint)
-        checkpoint_hash = _files_sha256((hvae_checkpoint, cascade_checkpoint))
+        cascade_data = None
+        cascade = None
+        cascade_checkpoint_hash = None
+        checkpoints = [hvae_checkpoint]
+        if config["include_cvae"]:
+            cascade_data = make_cvae_cascade_loaders(
+                data, config["batch_size"], _seed(seed, 10)
+            )
+            cascade = _fit_cvae_cascade(
+                file, features, cascade_data, config, layout.training, seed, retrain
+            )
+            cascade_checkpoint = layout.training / f"{file.stem}_cvae_cascade.pt"
+            cascade_checkpoint_hash = _file_sha256(cascade_checkpoint)
+            checkpoints.append(cascade_checkpoint)
+        checkpoint_hash = _files_sha256(checkpoints)
         training_hash = _file_sha256(simulation.training_file)
         testing_hash = _file_sha256(simulation.testing_file)
         if any(
@@ -1329,7 +1345,7 @@ def run_experiment(
                 f"equal the {model_sample_count} evaluated scenario rows"
             )
         sample_counts = dict.fromkeys(
-            (*NEURAL_METHODS, *challengers), model_sample_count
+            (*neural_methods, *challengers), model_sample_count
         )
         if experiment == "wasserstein":
             sample_counts.update(
@@ -1352,7 +1368,7 @@ def run_experiment(
         if experiment == "wasserstein":
             expected_results = {
                 (method, "joint_iv")
-                for method in (*NEURAL_METHODS, *challengers, "dgp")
+                for method in (*neural_methods, *challengers, "dgp")
             }
             actual_results = {(row["method"], row["distribution"]) for row in cached}
         else:
@@ -1367,7 +1383,7 @@ def run_experiment(
             }
             expected_results = {
                 (method, portfolio, confidence, pnl_component)
-                for method in (*NEURAL_METHODS, *challengers)
+                for method in (*neural_methods, *challengers)
                 for portfolio in portfolio_names
                 for confidence in config["confidence"]
                 for pnl_component in ("total", "iv_related")
@@ -1572,15 +1588,16 @@ def run_experiment(
         condition = terminal_condition(
             path, config["rv_windows"], **volatility_settings
         )
-        shocks["CVAE_HIST"] = _cvae_cascade_shocks(
-            cascade,
-            data,
-            condition,
-            model_sample_count,
-            _seed(seed, origin, 8),
-            target_spots,
-        )
-        shocks["HVAE_HIST"] = _model_shocks(
+        if cascade is not None:
+            shocks["CVAE_HIST"] = _cvae_cascade_shocks(
+                cascade,
+                data,
+                condition,
+                model_sample_count,
+                _seed(seed, origin, 8),
+                target_spots,
+            )
+        shocks["HVAE"] = _model_shocks(
             model,
             data,
             condition,
@@ -1588,26 +1605,13 @@ def run_experiment(
             _seed(seed, origin, 2),
             target_spots,
         )
-        hvae_dgp_spots = target_spots if common_spot_mode else true_spot_returns
-        hvae_dgp_seed = 9 if common_spot_mode else 2
-        shocks["HVAE_DGP"] = _model_shocks(
-            model,
-            data,
-            condition,
-            model_sample_count,
-            _seed(seed, origin, hvae_dgp_seed),
-            hvae_dgp_spots,
-        )
         if any(
             not np.array_equal(values[..., -1], target_spots)
-            for name, values in shocks.items()
-            if common_spot_mode or name != "HVAE_DGP"
+            for values in shocks.values()
         ):
             raise RuntimeError(
                 "controlled methods must use the common spot rows exactly"
             )
-        if not np.array_equal(shocks["HVAE_DGP"][..., -1], hvae_dgp_spots):
-            raise RuntimeError("HVAE_DGP spot rows disagree with the selected protocol")
         log.info(
             "Scenario draws ready (%.1fs); %s",
             time.perf_counter() - simulation_started,
@@ -2104,10 +2108,7 @@ def _var_rows(
             for component, pnl in reference_pnl.items()
         }
         common_spot_surfaces = {
-            name: spots
-            for name, (spots, _) in surfaces.items()
-            if not config.get("independent_dgp_spot_law", False)
-            or name != "HVAE_DGP"
+            name: spots for name, (spots, _) in surfaces.items()
         }
         if common_spot_surfaces:
             common_spots = next(iter(common_spot_surfaces.values()))
@@ -2117,13 +2118,6 @@ def _var_rows(
             ):
                 raise ValueError(
                     "controlled methods must share exact row-wise spot scenarios"
-                )
-            if config.get("var_spot_law") == "fhs_ot" and not np.array_equal(
-                np.sort(surfaces["HVAE_DGP"][0], axis=0),
-                np.sort(common_spots, axis=0),
-            ):
-                raise ValueError(
-                    "FHS-OT and HVAE_DGP must share exact empirical spot marginals"
                 )
             if not config.get("independent_dgp_spot_law", False) and not np.allclose(
                 oracle_spots, common_spots, rtol=0.0, atol=1e-12
@@ -2269,8 +2263,7 @@ def _surface_arbitrage_rows(
 
 
 _VAR_METHOD_ORDER = (
-    "HVAE_DGP",
-    "HVAE_HIST",
+    "HVAE",
     "CVAE_HIST",
     "FHS_IDXPX",
     "FHS_SNPX",
@@ -2278,8 +2271,7 @@ _VAR_METHOD_ORDER = (
     "HS_SNPX",
 )
 _VAR_METHOD_STYLES = {
-    "HVAE_HIST": ("HVAE_HIST", "#0072b2", "o"),
-    "HVAE_DGP": ("HVAE-DGP", "#56b4e9", "X"),
+    "HVAE": ("HVAE", "#0072b2", "o"),
     "CVAE_HIST": ("CVAE-HIST", "#6f4e7c", "P"),
     "FHS_IDXPX": ("FHS-IDX", "#d55e00", "s"),
     "FHS_SNPX": ("FHS-SN", "#009e73", "D"),
