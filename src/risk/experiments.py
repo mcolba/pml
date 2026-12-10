@@ -61,7 +61,14 @@ from src.risk.portfolio import (
     vega_matched_volatility_butterfly,
 )
 from src.risk.value_at_risk import (
+    conditional_coverage_bias,
+    conditional_coverage_rmse,
+    exceedance_rate,
+    log_var_bias,
+    log_var_rmse,
     portfolio_pnl,
+    quantile_loss,
+    relative_excess_quantile_loss,
     scenario_surfaces,
     value_at_risk,
 )
@@ -80,7 +87,7 @@ DEFAULT_CONFIG = (
 )
 ARBITRAGE_TOLERANCE = 1e-10
 NORMALIZED_SPOT = 100.0
-SCENARIO_PROTOCOL = "deterministic_joint_test_history_v7"
+SCENARIO_PROTOCOL = "deterministic_joint_test_history_v8_control_var_measures"
 NEURAL_METHODS = ("HVAE", "CVAE_HIST")
 FHS_METHODS = ("ewma", "garch")
 
@@ -115,7 +122,8 @@ def load_config(
     _check_keys(
         config,
         "data_directory data_run_id output_directory calibration_run var_spot_law "
-        "independent_dgp_spot_law include_cvae path_ids seed validation_fraction rv_windows "
+        "independent_dgp_spot_law include_cvae include_control path_ids seed "
+        "validation_fraction rv_windows "
         "forecast_count forecast_stride batch_size device confidence "
         + " ".join(sections),
     )
@@ -157,6 +165,8 @@ def load_config(
         raise ValueError("independent_dgp_spot_law must be true or false")
     if not isinstance(config["include_cvae"], bool):
         raise ValueError("include_cvae must be true or false")
+    if not isinstance(config["include_control"], bool):
+        raise ValueError("include_control must be true or false")
     if not independent_dgp_spot_law and spot_law != "vgsi_innovation_transport":
         raise ValueError(
             "independent_dgp_spot_law=false requires "
@@ -328,6 +338,16 @@ def _enabled_neural_methods(config: dict[str, Any]) -> tuple[str, ...]:
     if config["include_cvae"]:
         return NEURAL_METHODS
     return ("HVAE",)
+
+
+def _enabled_var_methods(
+    config: dict[str, Any],
+    neural_methods: Sequence[str],
+    challenger_methods: Sequence[str],
+) -> tuple[str, ...]:
+    """Return estimated and optional DGP-control methods used for VaR."""
+    methods = (*neural_methods, *challenger_methods)
+    return ("CONTROL", *methods) if config["include_control"] else methods
 
 
 def _positive_integer(value: Any, label: str) -> None:
@@ -545,6 +565,44 @@ def oracle_shocks(
     return np.concatenate(
         (changes, np.log(spots / path.spots[origin])[..., None]), axis=-1
     )
+
+
+def _control_shocks(
+    path: VGSIPath,
+    origin: int,
+    scenario_ids: np.ndarray,
+    count: int,
+    config: dict[str, Any],
+    seed: int,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Draw CONTROL shocks and return their independently seeded provenance."""
+    if config["independent_dgp_spot_law"]:
+        continuation = oracle_continuation(path, origin, count, seed)
+        spot_source = "direct_dgp_continuation"
+    else:
+        continuation = transport_vgsi_continuation(
+            path,
+            origin=origin,
+            scenario_ids=scenario_ids,
+            state_seed=seed,
+        )
+        spot_source = config["var_spot_law"]
+    values = oracle_shocks(
+        path,
+        origin,
+        continuation,
+        count,
+        config["sampling"]["pricing_chunk_size"],
+    )
+    spot_returns = np.column_stack(
+        (continuation.index_log_return, continuation.name_log_return)
+    )
+    return values, {
+        "control_seed": seed,
+        "control_spot_source": spot_source,
+        "control_spot_sha256": _array_sha256(spot_returns),
+        "control_scenario_count": count,
+    }
 
 
 def oracle_portfolio_values(
@@ -909,27 +967,31 @@ def _correlation_matrix_rmse(
     )
 
 
-def _historical_scenario_indices(
-    available: int, *, smoke_count: int | None
-) -> np.ndarray:
-    """Return all history rows, or a deterministic evenly spaced smoke subset."""
+def _historical_scenario_indices(available: int, *, requested: int) -> np.ndarray:
+    """Return a deterministic subset of the requested distinct history rows."""
     if (
         isinstance(available, bool)
         or not isinstance(available, int)
         or available < 1
     ):
         raise ValueError("historical scenario history must be a positive integer")
-    if smoke_count is not None and (
-        isinstance(smoke_count, bool)
-        or not isinstance(smoke_count, int)
-        or smoke_count < 1
+    if (
+        isinstance(requested, bool)
+        or not isinstance(requested, int)
+        or requested < 1
     ):
-        raise ValueError("smoke historical scenario count must be a positive integer")
-    if smoke_count is None or smoke_count >= available:
+        raise ValueError("requested historical scenario count must be a positive integer")
+    if requested > available:
+        raise ValueError(
+            f"sampling.model_samples={requested} requires at least {requested} "
+            f"distinct testing scenarios; found {available}. Regenerate the archive "
+            "or lower all common-mode sampling budgets consistently."
+        )
+    if requested == available:
         return np.arange(available, dtype=np.int64)
-    indices = np.rint(np.linspace(0, available - 1, smoke_count)).astype(np.int64)
-    if len(np.unique(indices)) != smoke_count:
-        raise RuntimeError("deterministic smoke scenario indices must be distinct")
+    indices = np.rint(np.linspace(0, available - 1, requested)).astype(np.int64)
+    if len(np.unique(indices)) != requested:
+        raise RuntimeError("deterministic historical scenario indices must be distinct")
     return indices
 
 
@@ -1328,11 +1390,8 @@ def run_experiment(
             raise RuntimeError(
                 "FHS proxy variants must share the observable testing spot scenarios"
             )
-        smoke_count = (
-            sampling["model_samples"] if config["_pair_limit"] is not None else None
-        )
         scenario_indices = _historical_scenario_indices(
-            available_spot_scenarios, smoke_count=smoke_count
+            available_spot_scenarios, requested=sampling["model_samples"]
         )
         model_sample_count = len(scenario_indices)
         scenario_ids = canonical_fhs_pool.scenario_ids[scenario_indices]
@@ -1344,9 +1403,11 @@ def run_experiment(
                 "common transported-spot mode requires all sampling budgets to "
                 f"equal the {model_sample_count} evaluated scenario rows"
             )
-        sample_counts = dict.fromkeys(
-            (*neural_methods, *challengers), model_sample_count
+        var_methods = _enabled_var_methods(config, neural_methods, tuple(challengers))
+        evaluated_methods = (
+            var_methods if experiment == "var" else (*neural_methods, *challengers)
         )
+        sample_counts = dict.fromkeys(evaluated_methods, model_sample_count)
         if experiment == "wasserstein":
             sample_counts.update(
                 dgp=sampling["model_samples"],
@@ -1383,7 +1444,7 @@ def run_experiment(
             }
             expected_results = {
                 (method, portfolio, confidence, pnl_component)
-                for method in (*neural_methods, *challengers)
+                for method in var_methods
                 for portfolio in portfolio_names
                 for confidence in config["confidence"]
                 for pnl_component in ("total", "iv_related")
@@ -1612,6 +1673,30 @@ def run_experiment(
             raise RuntimeError(
                 "controlled methods must use the common spot rows exactly"
             )
+        if experiment == "var" and config["include_control"]:
+            control_seed = _seed(seed, origin, 12)
+            shocks["CONTROL"], control_provenance = _control_shocks(
+                path,
+                local_origin,
+                scenario_ids,
+                model_sample_count,
+                config,
+                control_seed,
+            )
+            if common_spot_mode and not np.allclose(
+                shocks["CONTROL"][..., -1], target_spots, rtol=0.0, atol=1e-14
+            ):
+                raise RuntimeError(
+                    "CONTROL must use the common transported spot rows"
+                )
+            if common_spot_mode:
+                shocks["CONTROL"][..., -1] = target_spots
+                # Hash the canonical conditioning rows, avoiding exp/log round-trip
+                # differences in the continuation's reconstructed absolute spots.
+                control_provenance["control_spot_sha256"] = base[
+                    "common_spot_sha256"
+                ]
+            base.update(control_provenance)
         log.info(
             "Scenario draws ready (%.1fs); %s",
             time.perf_counter() - simulation_started,
@@ -1777,7 +1862,7 @@ def run_experiment(
                 summarize_results(subset, "var"),
                 layout.data / f"var_{component}_summary.csv",
             )
-        _write_var_mse_tables(frame, layout.tables)
+        _write_var_measure_tables(frame, layout.tables)
     if arbitrage_rows:
         _write_csv(
             summarize_arbitrage(pd.DataFrame(arbitrage_rows)),
@@ -2103,28 +2188,42 @@ def _var_rows(
             ),
             "iv_related": oracle_total_values - oracle_frozen_iv_values,
         }
+        reference_losses = {
+            component: -pnl for component, pnl in reference_pnl.items()
+        }
         reference = {
             component: value_at_risk(pnl, levels)
             for component, pnl in reference_pnl.items()
         }
-        common_spot_surfaces = {
-            name: spots for name, (spots, _) in surfaces.items()
+        controlled_spot_surfaces = {
+            name: spots
+            for name, (spots, _) in surfaces.items()
+            if name != "CONTROL"
         }
-        if common_spot_surfaces:
-            common_spots = next(iter(common_spot_surfaces.values()))
+        if controlled_spot_surfaces:
+            common_spots = next(iter(controlled_spot_surfaces.values()))
             if any(
                 not np.array_equal(spots, common_spots)
-                for spots in common_spot_surfaces.values()
+                for spots in controlled_spot_surfaces.values()
             ):
                 raise ValueError(
                     "controlled methods must share exact row-wise spot scenarios"
                 )
-            if not config.get("independent_dgp_spot_law", False) and not np.allclose(
-                oracle_spots, common_spots, rtol=0.0, atol=1e-12
-            ):
-                raise ValueError(
-                    "the VaR oracle and methods must share spot scenarios"
-                )
+            if not config.get("independent_dgp_spot_law", False):
+                if any(
+                    not np.allclose(spots, common_spots, rtol=0.0, atol=1e-12)
+                    for spots, _ in surfaces.values()
+                ):
+                    raise ValueError(
+                        "CONTROL and estimated methods must share spot scenarios "
+                        "in common mode"
+                    )
+                if not np.allclose(
+                    oracle_spots, common_spots, rtol=0.0, atol=1e-12
+                ):
+                    raise ValueError(
+                        "the VaR oracle and methods must share spot scenarios"
+                    )
         for name, (spots, iv) in surfaces.items():
             total_values = surface_portfolio_values(
                 portfolio,
@@ -2162,6 +2261,7 @@ def _var_rows(
                 for confidence, truth, prediction in zip(
                     levels, reference[component], estimate, strict=True
                 ):
+                    losses = reference_losses[component]
                     rows.append(
                         dict(
                             base,
@@ -2171,6 +2271,15 @@ def _var_rows(
                             confidence=confidence,
                             oracle_var=float(truth),
                             estimated_var=float(prediction),
+                            oracle_quantile_loss=quantile_loss(
+                                losses, float(truth), float(confidence)
+                            ),
+                            estimated_quantile_loss=quantile_loss(
+                                losses, float(prediction), float(confidence)
+                            ),
+                            exceedance_rate=exceedance_rate(
+                                losses, float(prediction)
+                            ),
                             error=float(prediction - truth),
                             absolute_error=float(abs(prediction - truth)),
                             initial_spot=NORMALIZED_SPOT,
@@ -2263,6 +2372,7 @@ def _surface_arbitrage_rows(
 
 
 _VAR_METHOD_ORDER = (
+    "CONTROL",
     "HVAE",
     "CVAE_HIST",
     "FHS_IDXPX",
@@ -2271,6 +2381,7 @@ _VAR_METHOD_ORDER = (
     "HS_SNPX",
 )
 _VAR_METHOD_STYLES = {
+    "CONTROL": ("CONTROL", "#4d4d4d", "X"),
     "HVAE": ("HVAE", "#0072b2", "o"),
     "CVAE_HIST": ("CVAE-HIST", "#6f4e7c", "P"),
     "FHS_IDXPX": ("FHS-IDX", "#d55e00", "s"),
@@ -2502,41 +2613,51 @@ def _latex_escape(text: str) -> str:
     return "".join(replacements.get(char, char) for char in text)
 
 
-def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
-    """Write total-P&L relative VaR bias and RMSE tables at 95% and 99%."""
-    total = frame.loc[frame["pnl_component"].eq("total")]
-    for confidence in (0.95, 0.99):
+def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
+    """Write the five total-P&L VaR comparison measures for each portfolio."""
+    required = {
+        "path_id",
+        "origin",
+        "portfolio",
+        "pnl_component",
+        "method",
+        "confidence",
+        "oracle_var",
+        "estimated_var",
+        "oracle_quantile_loss",
+        "estimated_quantile_loss",
+        "exceedance_rate",
+    }
+    missing = required.difference(frame.columns)
+    if missing:
+        raise ValueError(
+            "VaR measure tables require columns: " + ", ".join(sorted(missing))
+        )
+    total = frame.loc[frame["pnl_component"].eq("total")].copy()
+    confidences = sorted(
+        pd.to_numeric(total["confidence"], errors="raise").dropna().unique()
+    )
+    for confidence in confidences:
         subset = total.loc[
-            np.isclose(total["confidence"], confidence, rtol=0, atol=1e-10)
+            np.isclose(total["confidence"], confidence, rtol=0.0, atol=1e-10)
         ].copy()
-        if subset.empty:
-            log.info(
-                "No total VaR results at %.0f%%; error table skipped", 100 * confidence
-            )
-            continue
-
-        oracle = pd.to_numeric(subset["oracle_var"], errors="raise").to_numpy()
-        estimate = pd.to_numeric(subset["estimated_var"], errors="raise").to_numpy()
-        if (
-            not np.isfinite(oracle).all()
-            or not np.isfinite(estimate).all()
-            or (oracle == 0).any()
-        ):
-            raise ValueError(
-                f"relative VaR RMSE at {confidence:.0%} requires finite estimates "
-                "and finite, nonzero true VaR values"
-            )
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            subset["relative_error"] = (estimate - oracle) / oracle
-        if not np.isfinite(subset["relative_error"]).all():
-            raise ValueError(f"relative VaR error at {confidence:.0%} is not finite")
-        subset["squared_relative_error"] = subset["relative_error"] ** 2
-
         keys = ["path_id", "origin", "portfolio", "method"]
         if subset[keys].isna().any().any() or subset.duplicated(keys).any():
             raise ValueError(
-                "VaR RMSE requires unique, nonmissing path/portfolio/method observations"
+                "VaR measures require unique, nonmissing "
+                "path/portfolio/method observations"
             )
+        numeric_columns = (
+            "oracle_var",
+            "estimated_var",
+            "oracle_quantile_loss",
+            "estimated_quantile_loss",
+            "exceedance_rate",
+        )
+        for column in numeric_columns:
+            subset[column] = pd.to_numeric(subset[column], errors="raise")
+            if not np.isfinite(subset[column].to_numpy()).all():
+                raise ValueError(f"VaR measure column {column} must be finite")
         portfolios = _var_portfolios(subset, collapse_equivalent=False)
         methods = _var_methods(subset)
         observations = subset.set_index(["path_id", "origin"])
@@ -2549,24 +2670,60 @@ def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
                     reference = indices.sort_values()
                 elif not reference.equals(indices.sort_values()):
                     raise ValueError(
-                        f"VaR RMSE requires matched observations across models for {portfolio}"
+                        "VaR measures require matched observations across models "
+                        f"for {portfolio}"
                     )
 
-        grouped = subset.groupby(["method", "portfolio"])
+        records: list[dict[str, Any]] = []
+        for (method, portfolio), group in subset.groupby(
+            ["method", "portfolio"], sort=False
+        ):
+            oracle_scores = group["oracle_quantile_loss"].to_numpy()
+            estimated_vars = group["estimated_var"].to_numpy()
+            oracle_vars = group["oracle_var"].to_numpy()
+            relative_loss = (
+                float("nan")
+                if np.any(oracle_scores == 0.0)
+                else relative_excess_quantile_loss(
+                    group["estimated_quantile_loss"].to_numpy(), oracle_scores
+                )
+            )
+            valid_log_domain = np.all(estimated_vars > 0.0) and np.all(
+                oracle_vars > 0.0
+            )
+            records.append(
+                {
+                    "method": method,
+                    "portfolio": portfolio,
+                    "relative_excess_quantile_loss": relative_loss,
+                    "conditional_coverage_rmse": conditional_coverage_rmse(
+                        group["exceedance_rate"].to_numpy(), float(confidence)
+                    ),
+                    "conditional_coverage_bias": conditional_coverage_bias(
+                        group["exceedance_rate"].to_numpy(), float(confidence)
+                    ),
+                    "log_var_bias": (
+                        log_var_bias(estimated_vars, oracle_vars)
+                        if valid_log_domain
+                        else float("nan")
+                    ),
+                    "log_var_rmse": (
+                        log_var_rmse(estimated_vars, oracle_vars)
+                        if valid_log_domain
+                        else float("nan")
+                    ),
+                }
+            )
+        measures = pd.DataFrame.from_records(records).set_index(
+            ["method", "portfolio"]
+        )
         portfolio_columns = [key for key, _ in portfolios]
-        bias = grouped["relative_error"].mean().unstack("portfolio").reindex(
-            index=methods, columns=portfolio_columns
+        expected_index = pd.MultiIndex.from_product(
+            [methods, portfolio_columns], names=["method", "portfolio"]
         )
-        mse = grouped["squared_relative_error"].mean().unstack("portfolio").reindex(
-            index=methods, columns=portfolio_columns
-        )
-        bias["Overall"] = bias.mean(axis=1)
-        mse["Overall"] = mse.mean(axis=1)
-        percent_bias = bias * 100
-        percent_rmse = np.sqrt(mse) * 100
-        bias_minima = bias.abs().min(axis=0)
-        rmse_minima = mse.min(axis=0)
-        confidence_label = int(round(confidence * 100))
+        if not expected_index.difference(measures.index).empty:
+            raise ValueError("VaR measures require every model for every portfolio")
+
         short_labels = ("STR", "RR", "FLY", "CS", "SN-IDX", "SN-SN")
         portfolio_labels = []
         for portfolio, name in portfolios:
@@ -2583,55 +2740,86 @@ def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
             _latex_escape(_var_method_style(method, index)[0])
             for index, method in enumerate(methods)
         ]
+        confidence_label = f"{float(confidence):.0%}".removesuffix("%")
         lines = [
             r"% Required package: \usepackage{booktabs}",
             r"\begin{table}[htbp]",
             r"\centering",
             r"\small",
             (
-                rf"\caption{{Total P\&L VaR relative bias and \%RMSE at "
-                rf"{confidence_label}\%. Bias is $100\,\mathrm{{mean}}("
-                r"\widehat{\mathrm{VaR}}/\mathrm{VaR}_{\mathrm{true}}-1)$. "
-                r"RMSE is $100\sqrt{\mathrm{mean}((\widehat{\mathrm{VaR}}/"
-                r"\mathrm{VaR}_{\mathrm{true}}-1)^2)}$. The smallest absolute bias "
-                r"and lowest RMSE in each portfolio are bold.}"
+                rf"\caption{{Total P\&L VaR comparison measures at "
+                rf"{confidence_label}\%. Quantile loss is relative excess in percent; "
+                r"coverage measures are in basis points. Among non-CONTROL methods, "
+                r"the lowest RMSE/loss and smallest absolute bias in each portfolio "
+                r"are bold; -- denotes an undefined measure.}"
             ),
-            rf"\label{{tab:var-{confidence_label}-error}}",
+            rf"\label{{tab:var-{confidence_label}-measures}}",
             r"\scriptsize",
             r"\setlength{\tabcolsep}{4pt}",
-            r"\begin{tabular}{cl" + "r" * len(methods) + "}",
+            r"\begin{tabular}{ll" + "r" * len(methods) + "}",
             r"\toprule",
-            "Portfolio & Metric & " + " & ".join(method_labels) + r" \\",
+            "Portfolio & Measure & " + " & ".join(method_labels) + r" \\",
             r"\midrule",
         ]
-        table_rows = [*zip(portfolio_columns, portfolio_labels, strict=True)]
-        table_rows.append(("Overall", "Overall"))
-        for row_index, (column, label) in enumerate(table_rows):
-            bias_cells = []
-            rmse_cells = []
-            for method in methods:
-                formatted_bias = f"{percent_bias.loc[method, column]:.4f}"
-                bias_cells.append(
-                    r"\textbf{" + formatted_bias + "}"
-                    if abs(bias.loc[method, column]) == bias_minima[column]
-                    else formatted_bias
+        measure_rows = (
+            (
+                "relative_excess_quantile_loss",
+                r"Relative excess quantile loss (\%)",
+                False,
+            ),
+            ("conditional_coverage_rmse", r"Coverage RMSE (bp)", False),
+            ("conditional_coverage_bias", r"Coverage bias (bp)", True),
+            ("log_var_bias", r"Log VaR bias", True),
+            ("log_var_rmse", r"Log VaR RMSE", False),
+        )
+        ranking_eligible = np.asarray(
+            [method != "CONTROL" for method in methods], dtype=bool
+        )
+        for portfolio_index, ((portfolio, _), label) in enumerate(
+            zip(portfolios, portfolio_labels, strict=True)
+        ):
+            for measure_index, (column, measure_label, absolute) in enumerate(
+                measure_rows
+            ):
+                values = np.asarray(
+                    [measures.loc[(method, portfolio), column] for method in methods],
+                    dtype=float,
                 )
-                formatted_rmse = f"{percent_rmse.loc[method, column]:.4f}"
-                rmse_cells.append(
-                    r"\textbf{" + formatted_rmse + "}"
-                    if mse.loc[method, column] == rmse_minima[column]
-                    else formatted_rmse
+                objective = np.abs(values) if absolute else values
+                finite = np.isfinite(objective)
+                eligible = finite & ranking_eligible
+                best = (
+                    float(np.min(objective[eligible])) if np.any(eligible) else None
                 )
-            lines.append(
-                label + r" & \%Bias & " + " & ".join(bias_cells) + r" \\"
-            )
-            lines.append(r" & \%RMSE & " + " & ".join(rmse_cells) + r" \\")
-            if row_index < len(table_rows) - 2:
-                lines.append(r"\addlinespace[3pt]")
-            elif row_index == len(table_rows) - 2:
+                cells = []
+                for method, value, comparison in zip(
+                    methods, values, objective, strict=True
+                ):
+                    if not np.isfinite(value):
+                        cells.append(r"--")
+                        continue
+                    display_value = 0.0 if abs(value) < 0.5e-4 else value
+                    formatted = f"{display_value:.4f}"
+                    cells.append(
+                        r"\textbf{" + formatted + "}"
+                        if best is not None
+                        and method != "CONTROL"
+                        and np.isclose(comparison, best, rtol=1e-12, atol=1e-12)
+                        else formatted
+                    )
+                row_label = label if measure_index == 0 else ""
+                lines.append(
+                    row_label
+                    + " & "
+                    + measure_label
+                    + " & "
+                    + " & ".join(cells)
+                    + r" \\"
+                )
+            if portfolio_index < len(portfolios) - 1:
                 lines.append(r"\addlinespace[5pt]")
         lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}", ""])
-        destination = output / f"VaR_{confidence_label}_MSE.tex"
+        destination = output / f"VaR_{confidence_label}_measures.tex"
         temporary = destination.with_suffix(".tmp")
         temporary.write_text("\n".join(lines), encoding="utf-8")
         temporary.replace(destination)
