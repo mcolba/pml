@@ -2503,7 +2503,7 @@ def _latex_escape(text: str) -> str:
 
 
 def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
-    """Write total-P&L relative VaR RMSE tables for available 95% and 99% results."""
+    """Write total-P&L relative VaR bias and RMSE tables at 95% and 99%."""
     total = frame.loc[frame["pnl_component"].eq("total")]
     for confidence in (0.95, 0.99):
         subset = total.loc[
@@ -2511,7 +2511,7 @@ def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
         ].copy()
         if subset.empty:
             log.info(
-                "No total VaR results at %.0f%%; RMSE table skipped", 100 * confidence
+                "No total VaR results at %.0f%%; error table skipped", 100 * confidence
             )
             continue
 
@@ -2527,9 +2527,10 @@ def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
                 "and finite, nonzero true VaR values"
             )
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            subset["squared_relative_error"] = ((estimate - oracle) / oracle) ** 2
-        if not np.isfinite(subset["squared_relative_error"]).all():
-            raise ValueError(f"relative VaR RMSE at {confidence:.0%} is not finite")
+            subset["relative_error"] = (estimate - oracle) / oracle
+        if not np.isfinite(subset["relative_error"]).all():
+            raise ValueError(f"relative VaR error at {confidence:.0%} is not finite")
+        subset["squared_relative_error"] = subset["relative_error"] ** 2
 
         keys = ["path_id", "origin", "portfolio", "method"]
         if subset[keys].isna().any().any() or subset.duplicated(keys).any():
@@ -2551,18 +2552,23 @@ def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
                         f"VaR RMSE requires matched observations across models for {portfolio}"
                     )
 
-        mse = (
-            subset.groupby(["method", "portfolio"])["squared_relative_error"]
-            .mean()
-            .unstack("portfolio")
-            .reindex(index=methods, columns=[key for key, _ in portfolios])
+        grouped = subset.groupby(["method", "portfolio"])
+        portfolio_columns = [key for key, _ in portfolios]
+        bias = grouped["relative_error"].mean().unstack("portfolio").reindex(
+            index=methods, columns=portfolio_columns
         )
+        mse = grouped["squared_relative_error"].mean().unstack("portfolio").reindex(
+            index=methods, columns=portfolio_columns
+        )
+        bias["Overall"] = bias.mean(axis=1)
         mse["Overall"] = mse.mean(axis=1)
-        minima = mse.min(axis=0)
+        percent_bias = bias * 100
         percent_rmse = np.sqrt(mse) * 100
+        bias_minima = bias.abs().min(axis=0)
+        rmse_minima = mse.min(axis=0)
         confidence_label = int(round(confidence * 100))
         short_labels = ("STR", "RR", "FLY", "CS", "SN-IDX", "SN-SN")
-        headers = []
+        portfolio_labels = []
         for portfolio, name in portfolios:
             short_label = next(
                 (
@@ -2572,39 +2578,59 @@ def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
                 ),
                 name.replace("\n", " "),
             )
-            headers.append(_latex_escape(short_label))
+            portfolio_labels.append(_latex_escape(short_label))
+        method_labels = [
+            _latex_escape(_var_method_style(method, index)[0])
+            for index, method in enumerate(methods)
+        ]
         lines = [
+            r"% Required package: \usepackage{booktabs}",
             r"\begin{table}[htbp]",
             r"\centering",
             r"\small",
             (
-                rf"\caption{{Total P\&L VaR relative \%RMSE at {confidence_label}\%. "
-                r"Each entry is $100\sqrt{\mathrm{mean}((\widehat{\mathrm{VaR}}/"
-                r"\mathrm{VaR}_{\mathrm{true}}-1)^2)}$ across paths; overall is "
-                r"$100$ times the square root of the equally weighted mean portfolio "
-                r"MSEs. Lowest values are bold.}"
+                rf"\caption{{Total P\&L VaR relative bias and \%RMSE at "
+                rf"{confidence_label}\%. Bias is $100\,\mathrm{{mean}}("
+                r"\widehat{\mathrm{VaR}}/\mathrm{VaR}_{\mathrm{true}}-1)$. "
+                r"RMSE is $100\sqrt{\mathrm{mean}((\widehat{\mathrm{VaR}}/"
+                r"\mathrm{VaR}_{\mathrm{true}}-1)^2)}$. The smallest absolute bias "
+                r"and lowest RMSE in each portfolio are bold.}"
             ),
-            rf"\label{{tab:var-{confidence_label}-mse}}",
+            rf"\label{{tab:var-{confidence_label}-error}}",
             r"\scriptsize",
-            r"\setlength{\tabcolsep}{2pt}",
-            r"\begin{tabular}{l" + "r" * len(mse.columns) + "}",
-            r"\hline",
-            "Model & " + " & ".join([*headers, "Overall"]) + r" \\",
-            r"\hline",
+            r"\setlength{\tabcolsep}{4pt}",
+            r"\begin{tabular}{cl" + "r" * len(methods) + "}",
+            r"\toprule",
+            "Portfolio & Metric & " + " & ".join(method_labels) + r" \\",
+            r"\midrule",
         ]
-        for index, method in enumerate(methods):
-            cells = []
-            for column in mse.columns:
-                value = percent_rmse.loc[method, column]
-                formatted = f"{value:.4f}"
-                cells.append(
-                    r"\textbf{" + formatted + "}"
-                    if mse.loc[method, column] == minima[column]
-                    else formatted
+        table_rows = [*zip(portfolio_columns, portfolio_labels, strict=True)]
+        table_rows.append(("Overall", "Overall"))
+        for row_index, (column, label) in enumerate(table_rows):
+            bias_cells = []
+            rmse_cells = []
+            for method in methods:
+                formatted_bias = f"{percent_bias.loc[method, column]:.4f}"
+                bias_cells.append(
+                    r"\textbf{" + formatted_bias + "}"
+                    if abs(bias.loc[method, column]) == bias_minima[column]
+                    else formatted_bias
                 )
-            method_label = _latex_escape(_var_method_style(method, index)[0])
-            lines.append(method_label + " & " + " & ".join(cells) + r" \\")
-        lines.extend([r"\hline", r"\end{tabular}", r"\end{table}", ""])
+                formatted_rmse = f"{percent_rmse.loc[method, column]:.4f}"
+                rmse_cells.append(
+                    r"\textbf{" + formatted_rmse + "}"
+                    if mse.loc[method, column] == rmse_minima[column]
+                    else formatted_rmse
+                )
+            lines.append(
+                label + r" & \%Bias & " + " & ".join(bias_cells) + r" \\"
+            )
+            lines.append(r" & \%RMSE & " + " & ".join(rmse_cells) + r" \\")
+            if row_index < len(table_rows) - 2:
+                lines.append(r"\addlinespace[3pt]")
+            elif row_index == len(table_rows) - 2:
+                lines.append(r"\addlinespace[5pt]")
+        lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}", ""])
         destination = output / f"VaR_{confidence_label}_MSE.tex"
         temporary = destination.with_suffix(".tmp")
         temporary.write_text("\n".join(lines), encoding="utf-8")
