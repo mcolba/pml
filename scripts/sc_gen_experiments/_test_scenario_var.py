@@ -11,6 +11,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.risk.experiments import (
+    RunLayout,
     configure_logging,
     load_config,
     parse_arguments,
@@ -42,7 +43,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 def report(output: Path) -> None:
     """Print the saved VaR experiment tables and diagnostics."""
-    results = pd.read_csv(output / "var.csv")
+    layout = RunLayout(output)
+    results = pd.read_csv(layout.data / "var.csv")
     if "pnl_component" not in results:
         # Keep the reporting example readable for legacy/custom result fixtures.
         results["pnl_component"] = "total"
@@ -91,7 +93,7 @@ def report(output: Path) -> None:
                 index=False, float_format=lambda value: f"{value:.6g}"
             )
         )
-    arbitrage_summary = output / "arbitrage_summary.csv"
+    arbitrage_summary = layout.data / "arbitrage_summary.csv"
     if arbitrage_summary.exists():
         by_asset = pd.read_csv(arbitrage_summary)
         by_asset["surface_violation_percent"] = 100 * by_asset["surface_violation_rate"]
@@ -121,10 +123,10 @@ def report(output: Path) -> None:
         for confidence in (95, 99)
     ]
     print(
-        f"Saved combined results to {output / 'var.csv'}; component tables are "
+        f"Saved combined results to {layout.data / 'var.csv'}; component tables are "
         "var_total.csv, var_iv_related.csv, var_total_summary.csv and "
-        "var_iv_related_summary.csv. Multiplicative-error figures: "
-        + ", ".join(figure_names)
+        f"var_iv_related_summary.csv. Multiplicative-error figures in "
+        f"{layout.figures}: " + ", ".join(figure_names)
     )
 
 

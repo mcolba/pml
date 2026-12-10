@@ -11,7 +11,7 @@ import re
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -997,6 +997,39 @@ def _validate_historical_shocks(
         )
 
 
+@dataclass(frozen=True)
+class RunLayout:
+    """Subfolders of one run; ``config.json`` and provenance stay at ``root``."""
+
+    root: Path
+
+    @property
+    def training(self) -> Path:
+        """Model checkpoints and per-epoch training histories."""
+        return self.root / "training"
+
+    @property
+    def figures(self) -> Path:
+        """PNG/PDF figures."""
+        return self.root / "figures"
+
+    @property
+    def data(self) -> Path:
+        """Result and summary CSV files."""
+        return self.root / "data"
+
+    @property
+    def tables(self) -> Path:
+        """LaTeX tables."""
+        return self.root / "tables"
+
+    def create(self) -> RunLayout:
+        """Create any missing subfolder and return ``self``."""
+        for directory in (self.training, self.figures, self.data, self.tables):
+            directory.mkdir(parents=True, exist_ok=True)
+        return self
+
+
 def _create_run_directory(output_directory: str | Path, calibration_run: str) -> Path:
     """Create and return a unique UTC-timestamped calibration run directory."""
     calibration = Path(output_directory) / calibration_run
@@ -1104,6 +1137,7 @@ def run_experiment(
         recorded = json.loads(saved_config.read_text(encoding="utf-8"))
         if json.dumps(recorded, sort_keys=True) != json.dumps(config, sort_keys=True):
             raise ValueError("run_directory was created with a different configuration")
+    layout = RunLayout(output).create()
     log.info(
         "Starting %s experiment: %d paired simulation(s), one terminal forecast each, "
         "retrain=%s; outputs=%s",
@@ -1112,9 +1146,9 @@ def run_experiment(
         retrain,
         output,
     )
-    destination = output / f"{experiment}.csv"
+    destination = layout.data / f"{experiment}.csv"
     arbitrage_name = "arbitrage" if experiment == "var" else "wasserstein_arbitrage"
-    arbitrage_destination = output / f"{arbitrage_name}.csv"
+    arbitrage_destination = layout.data / f"{arbitrage_name}.csv"
     rows: list[dict[str, Any]] = (
         pd.read_csv(destination).to_dict("records")
         if destination.exists() and not retrain
@@ -1216,15 +1250,17 @@ def run_experiment(
             len(data.loaders["train"]),
             config["hvae"]["volatility_condition"],
         )
-        model = _fit_model(file, features, data, config, output, seed, retrain)
+        model = _fit_model(
+            file, features, data, config, layout.training, seed, retrain
+        )
         cascade_data = make_cvae_cascade_loaders(
             data, config["batch_size"], _seed(seed, 10)
         )
         cascade = _fit_cvae_cascade(
-            file, features, cascade_data, config, output, seed, retrain
+            file, features, cascade_data, config, layout.training, seed, retrain
         )
-        hvae_checkpoint = output / f"{file.stem}.pt"
-        cascade_checkpoint = output / f"{file.stem}_cvae_cascade.pt"
+        hvae_checkpoint = layout.training / f"{file.stem}.pt"
+        cascade_checkpoint = layout.training / f"{file.stem}_cvae_cascade.pt"
         hvae_checkpoint_hash = _file_sha256(hvae_checkpoint)
         cascade_checkpoint_hash = _file_sha256(cascade_checkpoint)
         checkpoint_hash = _files_sha256((hvae_checkpoint, cascade_checkpoint))
@@ -1728,21 +1764,22 @@ def run_experiment(
     frame = pd.DataFrame(rows)
     _write_csv(
         summarize_results(frame, experiment),
-        output / f"{experiment}_summary.csv",
+        layout.data / f"{experiment}_summary.csv",
     )
     if experiment == "var":
         for component, subset in frame.groupby("pnl_component", sort=False):
-            _write_csv(subset, output / f"var_{component}.csv")
+            _write_csv(subset, layout.data / f"var_{component}.csv")
             _write_csv(
                 summarize_results(subset, "var"),
-                output / f"var_{component}_summary.csv",
+                layout.data / f"var_{component}_summary.csv",
             )
+        _write_var_mse_tables(frame, layout.tables)
     if arbitrage_rows:
         _write_csv(
             summarize_arbitrage(pd.DataFrame(arbitrage_rows)),
-            output / f"{arbitrage_name}_summary.csv",
+            layout.data / f"{arbitrage_name}_summary.csv",
         )
-    _plot_results(frame, output, experiment)
+    _plot_results(frame, layout.figures, experiment)
     log.info(
         "Finished %s experiment in %.1fs", experiment, time.perf_counter() - started
     )
@@ -2421,7 +2458,9 @@ def _var_portfolios_equivalent(
     )
 
 
-def _var_portfolios(frame: pd.DataFrame) -> list[tuple[str, str]]:
+def _var_portfolios(
+    frame: pd.DataFrame, *, collapse_equivalent: bool = True
+) -> list[tuple[str, str]]:
     """Return ordered portfolio keys and concise publication labels."""
     present = set(frame["portfolio"].dropna().astype(str))
 
@@ -2435,7 +2474,9 @@ def _var_portfolios(frame: pd.DataFrame) -> list[tuple[str, str]]:
     ordered = sorted(present, key=lambda name: (metadata(name)[0], name))
     call = "delta_hedged_call_sn_5"
     put = "delta_hedged_put_sn_5"
-    equivalent_options = _var_portfolios_equivalent(frame, call, put)
+    equivalent_options = collapse_equivalent and _var_portfolios_equivalent(
+        frame, call, put
+    )
     if equivalent_options:
         ordered.remove(put)
     return [
@@ -2449,6 +2490,133 @@ def _var_portfolios(frame: pd.DataFrame) -> list[tuple[str, str]]:
         )
         for portfolio in ordered
     ]
+
+
+def _latex_escape(text: str) -> str:
+    """Escape data labels for use in LaTeX text mode."""
+    replacements = {
+        "\\": r"\textbackslash{}",
+        "{": r"\{",
+        "}": r"\}",
+        "$": r"\$",
+        "&": r"\&",
+        "#": r"\#",
+        "_": r"\_",
+        "%": r"\%",
+        "~": r"\textasciitilde{}",
+        "^": r"\textasciicircum{}",
+        "±": r"$\pm$",
+    }
+    return "".join(replacements.get(char, char) for char in text)
+
+
+def _write_var_mse_tables(frame: pd.DataFrame, output: Path) -> None:
+    """Write total-P&L relative VaR RMSE tables for available 95% and 99% results."""
+    total = frame.loc[frame["pnl_component"].eq("total")]
+    for confidence in (0.95, 0.99):
+        subset = total.loc[
+            np.isclose(total["confidence"], confidence, rtol=0, atol=1e-10)
+        ].copy()
+        if subset.empty:
+            log.info(
+                "No total VaR results at %.0f%%; RMSE table skipped", 100 * confidence
+            )
+            continue
+
+        oracle = pd.to_numeric(subset["oracle_var"], errors="raise").to_numpy()
+        estimate = pd.to_numeric(subset["estimated_var"], errors="raise").to_numpy()
+        if (
+            not np.isfinite(oracle).all()
+            or not np.isfinite(estimate).all()
+            or (oracle == 0).any()
+        ):
+            raise ValueError(
+                f"relative VaR RMSE at {confidence:.0%} requires finite estimates "
+                "and finite, nonzero true VaR values"
+            )
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            subset["squared_relative_error"] = ((estimate - oracle) / oracle) ** 2
+        if not np.isfinite(subset["squared_relative_error"]).all():
+            raise ValueError(f"relative VaR RMSE at {confidence:.0%} is not finite")
+
+        keys = ["path_id", "origin", "portfolio", "method"]
+        if subset[keys].isna().any().any() or subset.duplicated(keys).any():
+            raise ValueError(
+                "VaR RMSE requires unique, nonmissing path/portfolio/method observations"
+            )
+        portfolios = _var_portfolios(subset, collapse_equivalent=False)
+        methods = _var_methods(subset)
+        observations = subset.set_index(["path_id", "origin"])
+        for portfolio, _ in portfolios:
+            portfolio_rows = observations.loc[observations["portfolio"].eq(portfolio)]
+            reference = None
+            for method in methods:
+                indices = portfolio_rows.loc[portfolio_rows["method"].eq(method)].index
+                if reference is None:
+                    reference = indices.sort_values()
+                elif not reference.equals(indices.sort_values()):
+                    raise ValueError(
+                        f"VaR RMSE requires matched observations across models for {portfolio}"
+                    )
+
+        mse = (
+            subset.groupby(["method", "portfolio"])["squared_relative_error"]
+            .mean()
+            .unstack("portfolio")
+            .reindex(index=methods, columns=[key for key, _ in portfolios])
+        )
+        mse["Overall"] = mse.mean(axis=1)
+        minima = mse.min(axis=0)
+        percent_rmse = np.sqrt(mse) * 100
+        confidence_label = int(round(confidence * 100))
+        short_labels = ("STR", "RR", "FLY", "CS", "SN-IDX", "SN-SN")
+        headers = []
+        for portfolio, name in portfolios:
+            short_label = next(
+                (
+                    short_labels[index]
+                    for index, (pattern, _) in enumerate(_VAR_PORTFOLIO_PATTERNS)
+                    if pattern.fullmatch(portfolio)
+                ),
+                name.replace("\n", " "),
+            )
+            headers.append(_latex_escape(short_label))
+        lines = [
+            r"\begin{table}[htbp]",
+            r"\centering",
+            r"\small",
+            (
+                rf"\caption{{Total P\&L VaR relative \%RMSE at {confidence_label}\%. "
+                r"Each entry is $100\sqrt{\mathrm{mean}((\widehat{\mathrm{VaR}}/"
+                r"\mathrm{VaR}_{\mathrm{true}}-1)^2)}$ across paths; overall is "
+                r"$100$ times the square root of the equally weighted mean portfolio "
+                r"MSEs. Lowest values are bold.}"
+            ),
+            rf"\label{{tab:var-{confidence_label}-mse}}",
+            r"\scriptsize",
+            r"\setlength{\tabcolsep}{2pt}",
+            r"\begin{tabular}{l" + "r" * len(mse.columns) + "}",
+            r"\hline",
+            "Model & " + " & ".join([*headers, "Overall"]) + r" \\",
+            r"\hline",
+        ]
+        for index, method in enumerate(methods):
+            cells = []
+            for column in mse.columns:
+                value = percent_rmse.loc[method, column]
+                formatted = f"{value:.4f}"
+                cells.append(
+                    r"\textbf{" + formatted + "}"
+                    if mse.loc[method, column] == minima[column]
+                    else formatted
+                )
+            method_label = _latex_escape(_var_method_style(method, index)[0])
+            lines.append(method_label + " & " + " & ".join(cells) + r" \\")
+        lines.extend([r"\hline", r"\end{tabular}", r"\end{table}", ""])
+        destination = output / f"VaR_{confidence_label}_MSE.tex"
+        temporary = destination.with_suffix(".tmp")
+        temporary.write_text("\n".join(lines), encoding="utf-8")
+        temporary.replace(destination)
 
 
 def _plot_var_ratios(frame: pd.DataFrame, output: Path) -> None:

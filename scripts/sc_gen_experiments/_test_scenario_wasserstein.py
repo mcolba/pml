@@ -11,6 +11,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.risk.experiments import (
+    RunLayout,
     configure_logging,
     load_config,
     parse_arguments,
@@ -42,7 +43,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 def report(output: Path) -> None:
     """Print the saved Wasserstein experiment tables and diagnostics."""
-    results = pd.read_csv(output / "wasserstein.csv")
+    layout = RunLayout(output)
+    results = pd.read_csv(layout.data / "wasserstein.csv")
     summary = summarize_results(results, "wasserstein")
     print("joint_iv: multivariate IV changes only.")
     print("dgp: independent true-DGP draws versus the shared true-DGP reference.")
@@ -61,7 +63,7 @@ def report(output: Path) -> None:
         print(per_simulation.to_string(float_format=lambda value: f"{value:.6g}"))
     print("\nPer-simulation distance summary by joint distribution:")
     print(summary.to_string(index=False, float_format=lambda value: f"{value:.6g}"))
-    arbitrage_summary = output / "wasserstein_arbitrage_summary.csv"
+    arbitrage_summary = layout.data / "wasserstein_arbitrage_summary.csv"
     if arbitrage_summary.exists():
         by_asset = pd.read_csv(arbitrage_summary)
         by_asset["surface_violation_percent"] = 100 * by_asset["surface_violation_rate"]
