@@ -50,6 +50,7 @@ from src.risk.challengers import (
     PCAHistoricalSimulation,
     quantile_map_marginals,
 )
+from src.risk.inference import bootstrap_path_means, model_confidence_set
 from src.risk.portfolio import (
     Portfolio,
     delta_hedged_atm_straddle,
@@ -1152,6 +1153,7 @@ def run_experiment(
         "src/risk/arbitrage.py",
         "src/risk/portfolio.py",
         "src/risk/challengers.py",
+        "src/risk/inference.py",
         "src/risk/vgsi_innovation_transport.py",
         "src/risk/value_at_risk.py",
         "src/risk/experiments.py",
@@ -1862,7 +1864,8 @@ def run_experiment(
                 summarize_results(subset, "var"),
                 layout.data / f"var_{component}_summary.csv",
             )
-        _write_var_measure_tables(frame, layout.tables)
+        measures = _write_var_measure_tables(frame, layout.tables)
+        _write_csv(measures, layout.data / "var_total_measures.csv")
     if arbitrage_rows:
         _write_csv(
             summarize_arbitrage(pd.DataFrame(arbitrage_rows)),
@@ -2421,6 +2424,7 @@ _VAR_COMPONENT_LABELS = {
     "iv_related": "IV-related (at scenario spot)",
 }
 _VAR_BOOTSTRAP_REPETITIONS = 10_000
+_VAR_MEASURE_BOOTSTRAP_REPETITIONS = 100_000
 _VAR_BOOTSTRAP_SEED = 20261118
 _VAR_RATIO_BOUNDS = (0.5, 2.0)
 _VAR_RATIO_TICKS = (0.5, 0.75, 1.0, 1.5, 2.0)
@@ -2613,8 +2617,80 @@ def _latex_escape(text: str) -> str:
     return "".join(replacements.get(char, char) for char in text)
 
 
-def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
-    """Write the five total-P&L VaR comparison measures for each portfolio."""
+def _var_bias_intervals(group: pd.DataFrame, confidence: float) -> dict[str, float]:
+    """Bootstrap the two total-P&L biases over whole, independent paths."""
+    bounds = {
+        "conditional_coverage_bias_ci_low": np.nan,
+        "conditional_coverage_bias_ci_high": np.nan,
+        "log_var_bias_ci_low": np.nan,
+        "log_var_bias_ci_high": np.nan,
+    }
+    if group["path_id"].nunique() < 2:
+        return bounds
+
+    log_ratios = _var_log_ratio(group).to_numpy()
+    valid_log = np.isfinite(log_ratios).all()
+    columns = [group["exceedance_rate"].to_numpy()]
+    if valid_log:
+        columns.append(log_ratios)
+    means = bootstrap_path_means(
+        np.column_stack(columns),
+        group["path_id"],
+        repetitions=_VAR_MEASURE_BOOTSTRAP_REPETITIONS,
+        seed=_VAR_BOOTSTRAP_SEED,
+    )
+
+    # Coverage bias is an increasing affine transform of the mean breach rate.
+    for side, quantile in (("low", 0.025), ("high", 0.975)):
+        rate = np.quantile(means[:, 0], quantile)
+        coverage = conditional_coverage_bias(rate, confidence)
+        # Treat arithmetic roundoff at zero (e.g. 0.05 - (1 - 0.95)) as zero.
+        bounds[f"conditional_coverage_bias_ci_{side}"] = (
+            0.0 if abs(coverage) < 1e-12 else coverage
+        )
+        if valid_log:
+            log_bias = float(np.quantile(means[:, 1], quantile))
+            bounds[f"log_var_bias_ci_{side}"] = (
+                0.0 if abs(log_bias) < 1e-14 else log_bias
+            )
+    return bounds
+
+
+def _var_model_confidence_sets(
+    portfolio_rows: pd.DataFrame, confidence: float
+) -> dict[str, dict[str, bool]]:
+    """Compare eligible methods within one portfolio and VaR level."""
+    rows = portfolio_rows.set_index("method", append=True)
+    oracle = rows["oracle_quantile_loss"]
+    # Squaring before aggregation gives the same ranking as the reported RMSE.
+    losses = {
+        "relative_excess_quantile_loss": 100.0
+        * (rows["estimated_quantile_loss"] / oracle.where(oracle > 0) - 1.0),
+        "conditional_coverage_rmse": (rows["exceedance_rate"] - (1 - confidence)) ** 2,
+        "log_var_rmse": _var_log_ratio(rows) ** 2,
+    }
+    results: dict[str, dict[str, bool]] = {}
+    for metric, loss in losses.items():
+        # Exclude an undefined method for this metric only. Keep every path.
+        paired = loss.unstack("method").drop(columns="CONTROL", errors="ignore")
+        paired = paired.dropna(axis="columns")
+        paths = paired.index.get_level_values("path_id")
+        results[metric] = {}
+        if paths.nunique() < 2 or paired.shape[1] < 2:
+            continue
+        retained = model_confidence_set(
+            paired.to_numpy(),
+            paths,
+            repetitions=_VAR_MEASURE_BOOTSTRAP_REPETITIONS,
+            seed=_VAR_BOOTSTRAP_SEED,
+            alpha=0.05,
+        )
+        results[metric] = dict(zip(paired.columns, retained.tolist(), strict=True))
+    return results
+
+
+def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> pd.DataFrame:
+    """Write total-P&L comparison tables and return their unrounded measures."""
     required = {
         "path_id",
         "origin",
@@ -2637,6 +2713,7 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
     confidences = sorted(
         pd.to_numeric(total["confidence"], errors="raise").dropna().unique()
     )
+    all_records: list[dict[str, Any]] = []
     for confidence in confidences:
         subset = total.loc[
             np.isclose(total["confidence"], confidence, rtol=0.0, atol=1e-10)
@@ -2661,6 +2738,7 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
         portfolios = _var_portfolios(subset, collapse_equivalent=False)
         methods = _var_methods(subset)
         observations = subset.set_index(["path_id", "origin"])
+        confidence_sets = {}
         for portfolio, _ in portfolios:
             portfolio_rows = observations.loc[observations["portfolio"].eq(portfolio)]
             reference = None
@@ -2673,6 +2751,9 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
                         "VaR measures require matched observations across models "
                         f"for {portfolio}"
                     )
+            confidence_sets[portfolio] = _var_model_confidence_sets(
+                portfolio_rows, float(confidence)
+            )
 
         records: list[dict[str, Any]] = []
         for (method, portfolio), group in subset.groupby(
@@ -2693,8 +2774,10 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
             )
             records.append(
                 {
+                    "confidence": float(confidence),
                     "method": method,
                     "portfolio": portfolio,
+                    "n_paths": group["path_id"].nunique(),
                     "relative_excess_quantile_loss": relative_loss,
                     "conditional_coverage_rmse": conditional_coverage_rmse(
                         group["exceedance_rate"].to_numpy(), float(confidence)
@@ -2712,8 +2795,14 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
                         if valid_log_domain
                         else float("nan")
                     ),
+                    **_var_bias_intervals(group, float(confidence)),
+                    **{
+                        f"{metric}_mcs_95": membership.get(method)
+                        for metric, membership in confidence_sets[portfolio].items()
+                    },
                 }
             )
+        all_records.extend(records)
         measures = pd.DataFrame.from_records(records).set_index(
             ["method", "portfolio"]
         )
@@ -2748,10 +2837,15 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
             r"\small",
             (
                 rf"\caption{{Total P\&L VaR comparison measures at "
-                rf"{confidence_label}\%. Quantile loss is relative excess in percent; "
-                r"coverage measures are in basis points. Among non-CONTROL methods, "
+                rf"{confidence_label}\%. Quantile loss is relative excess in percent. "
+                r"Coverage measures are in basis points. Among non-CONTROL methods, "
                 r"the lowest RMSE/loss and smallest absolute bias in each portfolio "
-                r"are bold; -- denotes an undefined measure.}"
+                r"are bold. $^{\dagger}$ marks every member of the 95\% Model "
+                r"Confidence Set for each loss or RMSE row (at least two eligible "
+                r"models). A superscript $^{*}$ marks a bias whose 95\% percentile "
+                rf"bootstrap interval ({_VAR_MEASURE_BOOTSTRAP_REPETITIONS:,} "
+                r"path resamples) excludes zero. Both markers require at least two paths. "
+                r"-- denotes an undefined measure.}"
             ),
             rf"\label{{tab:var-{confidence_label}-measures}}",
             r"\scriptsize",
@@ -2778,14 +2872,14 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
         for portfolio_index, ((portfolio, _), label) in enumerate(
             zip(portfolios, portfolio_labels, strict=True)
         ):
-            for measure_index, (column, measure_label, absolute) in enumerate(
+            for measure_index, (column, measure_label, is_bias) in enumerate(
                 measure_rows
             ):
                 values = np.asarray(
                     [measures.loc[(method, portfolio), column] for method in methods],
                     dtype=float,
                 )
-                objective = np.abs(values) if absolute else values
+                objective = np.abs(values) if is_bias else values
                 finite = np.isfinite(objective)
                 eligible = finite & ranking_eligible
                 best = (
@@ -2800,13 +2894,20 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
                         continue
                     display_value = 0.0 if abs(value) < 0.5e-4 else value
                     formatted = f"{display_value:.4f}"
-                    cells.append(
-                        r"\textbf{" + formatted + "}"
-                        if best is not None
+                    if (
+                        best is not None
                         and method != "CONTROL"
                         and np.isclose(comparison, best, rtol=1e-12, atol=1e-12)
-                        else formatted
-                    )
+                    ):
+                        formatted = r"\textbf{" + formatted + "}"
+                    if is_bias:
+                        row = measures.loc[(method, portfolio)]
+                        if row[f"{column}_ci_low"] > 0 or row[f"{column}_ci_high"] < 0:
+                            # Keep decimal points aligned in right-justified columns.
+                            formatted += r"\rlap{$^{*}$}"
+                    elif confidence_sets[portfolio][column].get(method):
+                        formatted += r"\rlap{$^{\dagger}$}"
+                    cells.append(formatted)
                 row_label = label if measure_index == 0 else ""
                 lines.append(
                     row_label
@@ -2823,6 +2924,7 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> None:
         temporary = destination.with_suffix(".tmp")
         temporary.write_text("\n".join(lines), encoding="utf-8")
         temporary.replace(destination)
+    return pd.DataFrame.from_records(all_records)
 
 
 def _plot_var_ratios(frame: pd.DataFrame, output: Path) -> None:
