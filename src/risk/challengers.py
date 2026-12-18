@@ -90,6 +90,138 @@ def quantile_map_marginals(
     return mapped
 
 
+@dataclass(frozen=True)
+class _SurfacePCA:
+    """A training-only correlation PCA on a common IV grid."""
+
+    mean: NDArray[np.float64]
+    scale: NDArray[np.float64]
+    axes: NDArray[np.float64]
+
+    @classmethod
+    def fit(cls, changes: NDArray[np.float64], count: int) -> "_SurfacePCA":
+        # Stack name/date observations vertically, keeping one column per node.
+        rows = changes.reshape(-1, changes.shape[-1])
+        mean, scale = rows.mean(axis=0), rows.std(axis=0)
+        scale[scale == 0] = 1.0
+        axes = np.linalg.svd((rows - mean) / scale, full_matrices=False)[2][:count]
+        return cls(mean, scale, axes)
+
+    def scores(self, changes: NDArray[np.float64]) -> NDArray[np.float64]:
+        return ((changes - self.mean) / self.scale) @ self.axes.T
+
+    def reconstruct(self, scores: NDArray[np.float64]) -> NDArray[np.float64]:
+        return (scores @ self.axes) * self.scale + self.mean
+
+
+@dataclass(frozen=True)
+class FilteredSurfaceHistory:
+    """Date-aligned FHS outputs before choosing a donor for the masked surface.
+
+    For D history dates, A assets including the masked stock, P nodes and K
+    components per surface, IV arrays cover only the A-1 observable surfaces.
+    Spot returns and terminal variances are in original log-return units.
+    """
+
+    iv: NDArray[np.float64]  # (D, A-1, P)
+    spots: NDArray[np.float64]  # (D, A)
+    iv_residuals: NDArray[np.float64]  # (D, (A-1)*K), index then each liquid name
+    terminal_spot_variance: NDArray[np.float64]  # (A,)
+
+
+def filtered_surface_history(
+    training: ArrayLike,
+    history: ArrayLike,
+    n_components: int,
+    *,
+    decay: float | None = None,
+    garch: bool = False,
+) -> FilteredSurfaceHistory:
+    """Fit separate index and pooled stock PCAs and filter each score series.
+
+    Inputs have shape (dates, assets, IV nodes + 1), with log spot returns
+    last. Assets are the index, liquid stocks, then one stock with masked IV
+    and observed spot. Only training data determine both bases and scales.
+    Specify either an EWMA decay or GARCH. Each history date is retained once.
+    """
+    train = np.asarray(training, dtype=float)
+    test = np.asarray(history, dtype=float)
+    if (
+        train.ndim != 3
+        or train.shape[0] < 2
+        or train.shape[1] < 3
+        or train.shape[2] < 2
+        or test.ndim != 3
+        or not len(test)
+        or test.shape[1:] != train.shape[1:]
+    ):
+        raise ValueError(
+            "FHS requires aligned index, liquid stock and masked stock panels"
+        )
+    if (
+        isinstance(n_components, bool)
+        or not isinstance(n_components, int)
+        or not 1 <= n_components <= min(len(train) - 1, train.shape[2] - 1)
+    ):
+        raise ValueError(
+            "n_components must fit a single IV grid and the training dates"
+        )
+    for panel in (train, test):
+        if (
+            not np.isfinite(panel[:, :-1, :-1]).all()
+            or not np.isfinite(panel[..., -1]).all()
+        ):
+            raise ValueError(
+                "FHS requires finite observable IV changes and spot returns"
+            )
+    if not isinstance(garch, (bool, np.bool_)) or garch == (decay is not None):
+        raise ValueError("FHS requires either an EWMA decay or GARCH")
+
+    index = _SurfacePCA.fit(train[:, 0, :-1], n_components)
+    names = _SurfacePCA.fit(train[:, 1:-1, :-1], n_components)
+    spot_mean = train[..., -1].mean(axis=0)
+    spot_scale = train[..., -1].std(axis=0)
+    spot_scale[spot_scale == 0] = 1.0
+
+    def scores(panel: NDArray[np.float64]) -> NDArray[np.float64]:
+        # Keep names in separate columns so a filter never crosses name histories.
+        stock_scores = names.scores(panel[:, 1:-1, :-1])
+        return np.column_stack(
+            (
+                index.scores(panel[:, 0, :-1]),
+                stock_scores.reshape(len(panel), -1),
+                (panel[..., -1] - spot_mean) / spot_scale,
+            )
+        )
+
+    calibration, observed = scores(train), scores(test)
+    volatility = (
+        GARCH11.fit(calibration) if decay is None else GARCH11.ewma(decay, calibration)
+    )
+    initial = volatility.filter(calibration)[-1]
+    variances = volatility.filter(observed, initial)
+    residuals = (observed - volatility.mean) / np.sqrt(variances[:-1])
+    terminal = volatility.mean + residuals * np.sqrt(variances[-1])
+
+    n_assets = train.shape[1]
+    iv = np.empty_like(test[:, :-1, :-1])
+    iv[:, 0] = index.reconstruct(terminal[:, :n_components])
+    iv[:, 1:] = names.reconstruct(
+        terminal[:, n_components:-n_assets].reshape(
+            len(test), n_assets - 2, n_components
+        )
+    )
+    spots = terminal[:, -n_assets:] * spot_scale + spot_mean
+    if not np.isfinite(iv).all() or not np.isfinite(spots).all():
+        raise FloatingPointError("FHS reconstruction produced non-finite scenarios")
+    return FilteredSurfaceHistory(
+        iv=iv,
+        spots=spots,
+        iv_residuals=residuals[:, :-n_assets],
+        terminal_spot_variance=variances[-1, -n_assets:] * spot_scale**2,
+    )
+
+
 class FilteredHistoricalSpotSimulation:
     """Legacy standalone spot-FHS sampler for external callers.
 
@@ -99,9 +231,8 @@ class FilteredHistoricalSpotSimulation:
     residuals, rather than the calibration residuals, form the scenario pool.
     Sampling complete rows preserves contemporaneous cross-asset dependence.
 
-    The canonical scenario experiments do not use this resampling API; they use
-    :meth:`PCAHistoricalSimulation.scenario_pool` so every joint testing row is
-    retained exactly once.
+    The scenario experiments use :func:`filtered_surface_history` to retain
+    every joint testing row exactly once.
     """
 
     def __init__(self, decay: float = 0.94) -> None:
@@ -210,7 +341,7 @@ class FilteredHistoricalSpotSimulation:
 
 
 class PCAHistoricalSimulation:
-    """Build joint IV-factor and spot rows, optionally volatility-filtered.
+    """Legacy joint IV-factor and spot sampler, optionally volatility-filtered.
 
     PCA acts on train-standardized index/name IV changes only; spot returns
     remain explicit. Complete rows preserve IV/spot and cross-name dependence.
@@ -282,7 +413,7 @@ class PCAHistoricalSimulation:
         if self.filtered:
             self.volatility_filter_ = (
                 GARCH11.fit(self.scores_)
-                if self.garch
+                if self.decay is None
                 else GARCH11.ewma(self.decay, self.scores_)
             )
             variances = self.volatility_filter_.filter(self.scores_)

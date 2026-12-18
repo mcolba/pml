@@ -47,7 +47,8 @@ from src.risk.arbitrage import (
     cohen_surface_arbitrage_diagnostics,
 )
 from src.risk.challengers import (
-    PCAHistoricalSimulation,
+    FilteredSurfaceHistory,
+    filtered_surface_history,
     quantile_map_marginals,
 )
 from src.risk.inference import bootstrap_path_means, model_confidence_set
@@ -88,7 +89,8 @@ DEFAULT_CONFIG = (
 )
 ARBITRAGE_TOLERANCE = 1e-10
 NORMALIZED_SPOT = 100.0
-SCENARIO_PROTOCOL = "deterministic_joint_test_history_v8_control_var_measures"
+SCENARIO_PROTOCOL = "deterministic_joint_test_history_v9_raw_hs_split_fhs"
+HISTORICAL_METHODS = ("HS_IDXPX", "FHS_IDXPX", "HS_SNPX", "FHS_SNPX")
 NEURAL_METHODS = ("HVAE", "CVAE_HIST")
 FHS_METHODS = ("ewma", "garch")
 
@@ -1024,7 +1026,7 @@ def _volatility_settings(
 
 
 def _fhs_options(config: dict[str, Any]) -> dict[str, Any]:
-    """Return :class:`PCAHistoricalSimulation` keywords for the configured FHS."""
+    """Return volatility filter options for the configured FHS."""
     challengers = config["challengers"]
     if challengers["fhs_method"] == "garch":
         return {"garch": True}
@@ -1075,6 +1077,28 @@ def _validate_historical_shocks(values: np.ndarray, *, label: str, proxy: str) -
         raise ValueError(f"observable {label} spot returns must be finite for {proxy}")
     if np.any(~np.isfinite(values[..., :-1])):
         raise ValueError(f"{label} contains unresolved non-proxy IV shocks for {proxy}")
+
+
+def _historical_scenarios(
+    history: np.ndarray, fhs: FilteredSurfaceHistory, scenario_ids: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Replay raw HS rows and reconstructed FHS rows, then copy donor IVs."""
+    if (
+        fhs.iv.shape != history[:, :-1, :-1].shape
+        or fhs.spots.shape != history.shape[:2]
+    ):
+        raise ValueError("FHS must preserve every historical date and observable asset")
+    raw = history[scenario_ids]
+    filtered = np.zeros_like(raw)
+    filtered[:, :-1, :-1] = fhs.iv[scenario_ids]
+    filtered[..., -1] = fhs.spots[scenario_ids]
+    scenarios = {}
+    for proxy, donor in (("IDXPX", 0), ("SNPX", history.shape[1] - 2)):
+        for method, source in (("HS", raw), ("FHS", filtered)):
+            values = _proxy_hidden_iv(source, donor)
+            _validate_historical_shocks(values, label="testing", proxy=proxy)
+            scenarios[f"{method}_{proxy}"] = values
+    return scenarios
 
 
 @dataclass(frozen=True)
@@ -1264,7 +1288,6 @@ def run_experiment(
         n_assets = features.x.shape[1]
         observed_names = n_assets - 2
         hidden_asset = n_assets - 1
-        sibling_asset = hidden_asset - 1
         if observed_names < 1:
             raise ValueError(
                 "experiments require an index and at least two single names"
@@ -1274,13 +1297,11 @@ def run_experiment(
             config["validation_fraction"],
             config["_pair_limit"],
         )
-        # HS/FHS need no validation set: PCA, filter calibration and the filter
-        # state use every transition in the training archive.
-        training_archive_shocks = path_shocks(training_path)
-        if config["challengers"]["pca"]["n_components"] >= len(training_archive_shocks):
+        n_components = config["challengers"]["pca"]["n_components"]
+        if n_components > min(len(training_path.times) - 2, features.x.shape[-1]):
             raise ValueError(
-                "challengers.pca.n_components must be smaller than the training "
-                "archive size"
+                "challengers.pca.n_components must fit a single IV grid and be "
+                "smaller than the number of training shocks"
             )
         seed = _seed(config["seed"], path_id, 0)
         data = make_loaders(
@@ -1291,19 +1312,6 @@ def run_experiment(
             seed,
             observed_names=observed_names,
         )
-        testing_shocks = path_shocks(path)
-        testing_scenario_ids = np.arange(len(testing_shocks), dtype=np.int64)
-        historical_inputs: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        for proxy, asset in (("IDXPX", 0), ("SNPX", sibling_asset)):
-            proxy_inputs = (
-                _proxy_hidden_iv(training_archive_shocks, asset),
-                _proxy_hidden_iv(testing_shocks, asset),
-            )
-            for label, values in zip(
-                ("training", "testing"), proxy_inputs, strict=True
-            ):
-                _validate_historical_shocks(values, label=label, proxy=proxy)
-            historical_inputs[proxy] = proxy_inputs
         log.info(
             "path_%03d training: %d usable observations after %d-day warm-up, "
             "%d assets (%d fitted names, SN %d always masked), %d IV-shock/%d "
@@ -1361,46 +1369,11 @@ def run_experiment(
             arbitrage_rows = [
                 row for row in arbitrage_rows if row["path_id"] != path_id
             ]
-        challengers = {}
-        scenario_pools = {}
-        for proxy in ("IDXPX", "SNPX"):
-            training_shocks, proxy_testing_shocks = historical_inputs[proxy]
-            for method, options in (("HS", {}), ("FHS", _fhs_options(config))):
-                name = f"{method}_{proxy}"
-                challenger = PCAHistoricalSimulation(
-                    config["challengers"]["pca"]["n_components"], **options
-                ).fit(training_shocks)
-                challengers[name] = challenger
-                # The filter state continues from the training archive's
-                # terminal row, which is the testing archive's first date.
-                scenario_pools[name] = challenger.scenario_pool(
-                    training_shocks[:0],
-                    proxy_testing_shocks,
-                    scenario_ids=testing_scenario_ids,
-                )
-        canonical_fhs_pool = scenario_pools["FHS_IDXPX"]
-        available_spot_scenarios = len(canonical_fhs_pool.shocks)
-        for name, pool in scenario_pools.items():
-            if (
-                len(pool.shocks) != available_spot_scenarios
-                or available_spot_scenarios != len(testing_shocks)
-                or not np.array_equal(pool.scenario_ids, testing_scenario_ids)
-            ):
-                raise RuntimeError(
-                    f"{name} must retain every testing scenario exactly once"
-                )
-        canonical_fhs_spots = canonical_fhs_pool.shocks[..., -1]
-        if not np.array_equal(
-            scenario_pools["FHS_SNPX"].shocks[..., -1], canonical_fhs_spots
-        ):
-            raise RuntimeError(
-                "FHS proxy variants must share the observable testing spot scenarios"
-            )
-        scenario_indices = _historical_scenario_indices(
+        available_spot_scenarios = len(path.times) - 1
+        scenario_ids = _historical_scenario_indices(
             available_spot_scenarios, requested=sampling["model_samples"]
         )
-        model_sample_count = len(scenario_indices)
-        scenario_ids = canonical_fhs_pool.scenario_ids[scenario_indices]
+        model_sample_count = len(scenario_ids)
         if not config["independent_dgp_spot_law"] and any(
             sampling[key] != model_sample_count
             for key in ("model_samples", "oracle_samples", "density_samples")
@@ -1409,9 +1382,9 @@ def run_experiment(
                 "common transported-spot mode requires all sampling budgets to "
                 f"equal the {model_sample_count} evaluated scenario rows"
             )
-        var_methods = _enabled_var_methods(config, neural_methods, tuple(challengers))
+        var_methods = _enabled_var_methods(config, neural_methods, HISTORICAL_METHODS)
         evaluated_methods = (
-            var_methods if experiment == "var" else (*neural_methods, *challengers)
+            var_methods if experiment == "var" else (*neural_methods, *HISTORICAL_METHODS)
         )
         sample_counts = dict.fromkeys(evaluated_methods, model_sample_count)
         if experiment == "wasserstein":
@@ -1432,10 +1405,12 @@ def run_experiment(
             for row in rows
             if int(row["path_id"]) == path_id and int(row["origin"]) == origin
         ]
+        expected_results: set[tuple[Any, ...]]
+        actual_results: set[tuple[Any, ...]]
         if experiment == "wasserstein":
             expected_results = {
                 (method, "joint_iv")
-                for method in (*neural_methods, *challengers, "dgp")
+                for method in (*neural_methods, *HISTORICAL_METHODS, "dgp")
             }
             actual_results = {(row["method"], row["distribution"]) for row in cached}
         else:
@@ -1486,13 +1461,16 @@ def run_experiment(
             for row in arbitrage_rows
             if (int(row["path_id"]), int(row["origin"])) != (path_id, origin)
         ]
-        canonical_fhs_model = challengers["FHS_IDXPX"]
-        terminal_spot_variance = canonical_fhs_pool.terminal_variance[
-            canonical_fhs_model.n_components :
-        ]
-        spot_scale = canonical_fhs_model.scale_[..., -1]
-        if terminal_spot_variance.shape != spot_scale.shape:
-            raise RuntimeError("joint FHS terminal spot variance has an invalid shape")
+        # Fit once on the full training archive, without duplicating either donor.
+        # All history rows advance the filter before selecting the scenario subset.
+        testing_shocks = path_shocks(path)
+        fhs = filtered_surface_history(
+            path_shocks(training_path),
+            testing_shocks,
+            n_components,
+            **_fhs_options(config),
+        )
+        canonical_fhs_spots = fhs.spots
         base = {
             "path_id": path_id,
             "path_seed": int(path.metadata.get("path_seed", path_id)),
@@ -1505,8 +1483,9 @@ def run_experiment(
             "evaluated_scenario_count": model_sample_count,
             "spot_fhs_history_count": available_spot_scenarios,
             "fhs_method": config["challengers"]["fhs_method"],
+            "fhs_components_per_surface": n_components,
             "terminal_mean_spot_fhs_variance": float(
-                np.mean(spot_scale**2 * terminal_spot_variance) / path.dt
+                np.mean(fhs.terminal_spot_variance) / path.dt
             ),
             "training_sha256": training_hash,
             "testing_sha256": testing_hash,
@@ -1517,7 +1496,7 @@ def run_experiment(
         simulation_started = time.perf_counter()
         log.info(
             "Simulating path_%03d at test-terminal origin %d: %d scenarios/method, "
-            "%d oracle draws; joint-FHS pool=%d observable test rows",
+            "%d oracle draws; FHS pool=%d observable test rows",
             path_id,
             origin,
             model_sample_count,
@@ -1530,14 +1509,8 @@ def run_experiment(
             max(sampling["oracle_samples"], model_sample_count),
             _seed(seed, origin, 1),
         )
-        shocks = {
-            name: pool.shocks[scenario_indices].copy()
-            for name, pool in scenario_pools.items()
-        }
-        for name, values in shocks.items():
-            proxy = 0 if name.endswith("IDXPX") else sibling_asset
-            values[:, hidden_asset, :-1] = values[:, proxy, :-1]
-        target_spots = canonical_fhs_spots[scenario_indices].copy()
+        shocks = _historical_scenarios(testing_shocks, fhs, scenario_ids)
+        target_spots = canonical_fhs_spots[scenario_ids].copy()
         direct_oracle_spot_returns = np.column_stack(
             (
                 continuation.index_log_return,
@@ -1579,13 +1552,13 @@ def run_experiment(
             )
         base.update(
             fhs_dgp_spot_pearson_correlation_rmse=_correlation_matrix_rmse(
-                canonical_fhs_spots[scenario_indices], true_spot_returns
+                canonical_fhs_spots[scenario_ids], true_spot_returns
             ),
             common_dgp_spot_pearson_correlation_rmse=_correlation_matrix_rmse(
                 target_spots, true_spot_returns
             ),
             fhs_dgp_spot_spearman_correlation_rmse=_correlation_matrix_rmse(
-                canonical_fhs_spots[scenario_indices],
+                canonical_fhs_spots[scenario_ids],
                 true_spot_returns,
                 rank=True,
             ),

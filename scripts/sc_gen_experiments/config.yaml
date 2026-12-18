@@ -32,11 +32,11 @@ hvae:
   annealing_epochs: 100
   validation_beta: 1.0          # fixed-beta training monitor for checkpoint selection
 
-challengers:                    # PCA-HS/FHS; fitted on the full training archive
+challengers:                    # HS replays raw IV shocks. Only FHS uses PCA.
   fhs_method: ewma              # ewma, or garch: GARCH(1,1) per score by Gaussian QMLE
   ewma_decay: 0.94              # EWMA FHS decay; also used by hvae ewma_volatility
   pca:
-    n_components: 8             # IV factors; spot returns remain separate
+    n_components: 8             # Per basis (index and pooled liquid stocks), filtered per asset
 
 sampling:
   model_samples: 10_000             # distinct testing rows per estimated/control method
