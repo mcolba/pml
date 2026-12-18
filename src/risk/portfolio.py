@@ -397,9 +397,7 @@ def gross_vega01(
     for leg in portfolio.options:
         remaining = leg.expiry - time
         if remaining < -1e-12:
-            raise ValueError(
-                "cannot compute current vega after option expiry"
-            )
+            raise ValueError("cannot compute current vega after option expiry")
         if remaining <= 1e-12:
             continue
         volatility = surface_volatility(
@@ -805,9 +803,7 @@ def _wing_strike(
         raise ValueError("wing_lkft must be finite and positive")
     coordinate = float(wing_lkft) if is_call else -float(wing_lkft)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        strike = spot * np.exp(
-            (rate - dividend) * tenor + coordinate * np.sqrt(tenor)
-        )
+        strike = spot * np.exp((rate - dividend) * tenor + coordinate * np.sqrt(tenor))
     if not np.isfinite(strike) or strike <= 0:
         raise ValueError("wing_lkft produces an invalid strike")
     return float(strike)
@@ -1015,9 +1011,7 @@ def vega_matched_risk_reversal(
         )
         for is_call in (False, True)
     ]
-    return _delta_hedged(
-        s.size, legs, f"vega_matched_risk_reversal_asset_{asset}"
-    )
+    return _delta_hedged(s.size, legs, f"vega_matched_risk_reversal_asset_{asset}")
 
 
 def vega_matched_volatility_butterfly(
@@ -1078,12 +1072,8 @@ def vega_matched_volatility_butterfly(
                 bounds=bounds,
             ),
         )
-    put_exposure = _matched_vega(
-        wing_states[False][2], wing_states[False][3], basis
-    )
-    call_exposure = _matched_vega(
-        wing_states[True][2], wing_states[True][3], basis
-    )
+    put_exposure = _matched_vega(wing_states[False][2], wing_states[False][3], basis)
+    call_exposure = _matched_vega(wing_states[True][2], wing_states[True][3], basis)
     call_quantity = put_exposure / call_exposure
     atm_strike, _, atm_vega, atm_volatility = _atm_straddle_state(
         surfaces[asset],
@@ -1179,9 +1169,7 @@ def vega_matched_straddle_calendar(
     short_exposure = _matched_vega(
         states[short_tenor][2], states[short_tenor][3], basis
     )
-    long_exposure = _matched_vega(
-        states[long_tenor][2], states[long_tenor][3], basis
-    )
+    long_exposure = _matched_vega(states[long_tenor][2], states[long_tenor][3], basis)
     quantities = {
         short_tenor: -long_exposure / short_exposure,
         long_tenor: 1.0,
@@ -1214,8 +1202,98 @@ def vega_matched_straddle_calendar(
                     delta,
                 )
             )
+    return _delta_hedged(s.size, legs, f"vega_matched_straddle_calendar_asset_{asset}")
+
+
+def delta_gamma_vega_hedged_short_put(
+    spots: ArrayLike,
+    iv: ArrayLike,
+    tenors: ArrayLike,
+    lkft: ArrayLike,
+    *,
+    time: float = 0.0,
+    tenor: float = 0.5,
+    hedge_tenor: float = 1 / 12,
+    asset: int = 1,
+    put_delta: float = 0.25,
+    vega_basis: Literal["absolute", "relative"] = "absolute",
+    rate: float = 0.0,
+    dividends: ArrayLike = 0.0,
+    bounds: Literal["flat", "raise"] = "flat",
+) -> Portfolio:
+    """Return a short downside put hedged to zero Black delta, gamma and vega.
+
+    One put at ``tenor`` is sold at the strike solving
+    ``abs(spot delta) == put_delta``. ATM-forward calls at ``tenor`` and
+    ``hedge_tenor`` jointly remove its selected-basis vega and Black gamma,
+    and a fixed spot holding removes the remaining inception delta.
+    """
+    s, surfaces, q = _portfolio_market(spots, iv, dividends, time=time)
+    asset = _portfolio_asset(asset, s.size)
+    tenor = _portfolio_tenor(tenor)
+    hedge_tenor = _portfolio_tenor(hedge_tenor, "hedge_tenor")
+    if hedge_tenor >= tenor:
+        raise ValueError("hedge_tenor must be shorter than tenor")
+    basis = _vega_basis(vega_basis)
+    spot, dividend = float(s[asset]), float(q[asset])
+    put_strike = _delta_strike(
+        surfaces[asset],
+        tenors,
+        lkft,
+        spot,
+        tenor,
+        put_delta,
+        rate=rate,
+        dividend=dividend,
+        is_call=False,
+        bounds=bounds,
+    )
+    specifications = (
+        (put_strike, tenor, False),
+        (float(spot * np.exp((rate - dividend) * tenor)), tenor, True),
+        (float(spot * np.exp((rate - dividend) * hedge_tenor)), hedge_tenor, True),
+    )
+    states = []
+    for strike, maturity, is_call in specifications:
+        delta, vega, volatility = _option_state(
+            surfaces[asset],
+            tenors,
+            lkft,
+            spot,
+            strike,
+            maturity,
+            rate=rate,
+            dividend=dividend,
+            is_call=is_call,
+            bounds=bounds,
+        )
+        # Black gamma equals vega / (S^2 sigma tau), including dividends.
+        gamma = vega / (spot**2 * volatility * maturity)
+        exposure = _matched_vega(vega, volatility, basis)
+        states.append((strike, maturity, is_call, delta, exposure, gamma))
+    hedges = np.array(
+        [[state[4] for state in states[1:]], [state[5] for state in states[1:]]]
+    )
+    target = np.array([states[0][4], states[0][5]])
+    try:
+        quantities = (-1.0, *np.linalg.solve(hedges, target))
+    except np.linalg.LinAlgError as error:
+        raise ValueError(
+            "ATM call hedges cannot neutralize put vega and gamma"
+        ) from error
+    if not np.isfinite(quantities).all():
+        raise FloatingPointError("hedge quantities must be finite")
+    legs = [
+        (
+            OptionLeg(asset, strike, time + maturity, float(quantity), is_call),
+            delta,
+        )
+        for (strike, maturity, is_call, delta, _, _), quantity in zip(
+            states, quantities, strict=True
+        )
+    ]
     return _delta_hedged(
-        s.size, legs, f"vega_matched_straddle_calendar_asset_{asset}"
+        s.size, legs, f"delta_gamma_vega_hedged_short_put_asset_{asset}"
     )
 
 

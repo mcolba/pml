@@ -12,7 +12,7 @@ import sys
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -53,11 +53,11 @@ from src.risk.challengers import (
 from src.risk.inference import bootstrap_path_means, model_confidence_set
 from src.risk.portfolio import (
     Portfolio,
+    delta_gamma_vega_hedged_short_put,
     delta_hedged_atm_straddle,
     normalize_gross_vega01,
     surface_portfolio_values,
     vega_matched_risk_reversal,
-    vega_matched_straddle_calendar,
     vega_matched_straddle_spread,
     vega_matched_volatility_butterfly,
 )
@@ -118,7 +118,7 @@ def load_config(
         "hvae": "z1_dim z2_dim hidden_dim learning_rate max_epochs patience beta_start beta_target annealing_epochs validation_beta volatility_condition",
         "challengers": "fhs_method ewma_decay pca",
         "sampling": "model_samples oracle_samples density_samples projections pricing_chunk_size",
-        "portfolio": "type tenor calendar_short_tenor calendar_tenor wing_lkft vega_basis bounds",
+        "portfolio": "type tenor wing_tenor put_tenor gamma_hedge_tenor put_delta wing_lkft vega_basis bounds",
     }
     _check_keys(
         config,
@@ -158,8 +158,7 @@ def load_config(
         "vgsi_innovation_transport",
     }:
         raise ValueError(
-            "var_spot_law must be 'fhs', 'fhs_ot' or "
-            "'vgsi_innovation_transport'"
+            "var_spot_law must be 'fhs', 'fhs_ot' or 'vgsi_innovation_transport'"
         )
     independent_dgp_spot_law = config["independent_dgp_spot_law"]
     if not isinstance(independent_dgp_spot_law, bool):
@@ -217,13 +216,17 @@ def load_config(
         _positive_integer(value, key)
     if config["sampling"]["density_samples"] > config["sampling"]["oracle_samples"]:
         raise ValueError("density_samples must not exceed oracle_samples")
-    if not independent_dgp_spot_law and len(
-        {
-            config["sampling"]["model_samples"],
-            config["sampling"]["oracle_samples"],
-            config["sampling"]["density_samples"],
-        }
-    ) != 1:
+    if (
+        not independent_dgp_spot_law
+        and len(
+            {
+                config["sampling"]["model_samples"],
+                config["sampling"]["oracle_samples"],
+                config["sampling"]["density_samples"],
+            }
+        )
+        != 1
+    ):
         raise ValueError(
             "common transported-spot mode requires model_samples, oracle_samples "
             "and density_samples to be equal"
@@ -238,17 +241,16 @@ def load_config(
             "unsupported portfolio type; add its builder in build_portfolios"
         )
     portfolio = config["portfolio"]
-    if (
-        not isinstance(portfolio["vega_basis"], str)
-        or portfolio["vega_basis"] not in {"absolute", "relative"}
-    ):
-        raise ValueError(
-            "portfolio.vega_basis must be 'absolute' or 'relative'"
-        )
+    if not isinstance(portfolio["vega_basis"], str) or portfolio["vega_basis"] not in {
+        "absolute",
+        "relative",
+    }:
+        raise ValueError("portfolio.vega_basis must be 'absolute' or 'relative'")
     tenors = (
         portfolio["tenor"],
-        portfolio["calendar_short_tenor"],
-        portfolio["calendar_tenor"],
+        portfolio["wing_tenor"],
+        portfolio["put_tenor"],
+        portfolio["gamma_hedge_tenor"],
     )
     if any(
         isinstance(tenor, bool)
@@ -260,10 +262,17 @@ def load_config(
         raise ValueError(
             "portfolio requires positive tenors and bounds='flat' or 'raise'"
         )
-    if portfolio["calendar_tenor"] <= portfolio["calendar_short_tenor"]:
+    if portfolio["gamma_hedge_tenor"] >= portfolio["put_tenor"]:
         raise ValueError(
-            "portfolio.calendar_tenor must exceed portfolio.calendar_short_tenor"
+            "portfolio.gamma_hedge_tenor must be shorter than portfolio.put_tenor"
         )
+    put_delta = portfolio["put_delta"]
+    if (
+        isinstance(put_delta, bool)
+        or not isinstance(put_delta, (int, float))
+        or not 0 < put_delta < 1
+    ):
+        raise ValueError("portfolio.put_delta must lie strictly between zero and one")
     wing_lkft = portfolio["wing_lkft"]
     if (
         isinstance(wing_lkft, bool)
@@ -389,7 +398,13 @@ def build_portfolios(
     *,
     current_iv: np.ndarray | None = None,
 ) -> list[Portfolio]:
-    """Build spot-100 portfolios with unit gross vega01 at the actual IV state."""
+    """Build spot-100 portfolios with unit gross vega01 at the actual IV state.
+
+    ATM straddles and both straddle spreads use ``tenor``; the risk reversal and
+    butterfly use ``wing_tenor``. The short ``put_delta`` put at ``put_tenor`` is
+    hedged to zero delta, gamma and vega with ATM calls at ``put_tenor`` and
+    ``gamma_hedge_tenor`` plus spot.
+    """
     if settings["type"] != "surface_risk_suite":
         raise ValueError(f"unsupported portfolio type: {settings['type']}")
     surfaces = observable_current_iv(path, origin) if current_iv is None else current_iv
@@ -425,7 +440,7 @@ def build_portfolios(
                 surfaces,
                 path.tenors,
                 path.lkft,
-                tenor=settings["tenor"],
+                tenor=settings["wing_tenor"],
                 asset=hidden_asset,
                 wing_lkft=settings["wing_lkft"],
                 **matched,
@@ -438,7 +453,7 @@ def build_portfolios(
                 surfaces,
                 path.tenors,
                 path.lkft,
-                tenor=settings["tenor"],
+                tenor=settings["wing_tenor"],
                 asset=hidden_asset,
                 wing_lkft=settings["wing_lkft"],
                 **matched,
@@ -446,17 +461,18 @@ def build_portfolios(
             f"vega_matched_volatility_butterfly_sn_{hidden_asset}",
         ),
         (
-            vega_matched_straddle_calendar(
+            delta_gamma_vega_hedged_short_put(
                 spots,
                 surfaces,
                 path.tenors,
                 path.lkft,
-                short_tenor=settings["calendar_short_tenor"],
-                long_tenor=settings["calendar_tenor"],
+                tenor=settings["put_tenor"],
+                hedge_tenor=settings["gamma_hedge_tenor"],
                 asset=hidden_asset,
+                put_delta=settings["put_delta"],
                 **matched,
             ),
-            f"vega_matched_straddle_calendar_sn_{hidden_asset}",
+            f"delta_gamma_vega_hedged_short_put_sn_{hidden_asset}",
         ),
         (
             vega_matched_straddle_spread(
@@ -888,9 +904,7 @@ def _cvae_cascade_shocks(
         raise ValueError("spot_shocks must have shape (count, assets)")
     parameter = next(model.parameters())
     c_mean = np.concatenate((data.c_scaler.mean, data.c_scaler.mean[-1:]), axis=0)
-    c_scale = np.concatenate(
-        (data.c_scaler.scale, data.c_scaler.scale[-1:]), axis=0
-    )
+    c_scale = np.concatenate((data.c_scaler.scale, data.c_scaler.scale[-1:]), axis=0)
     conditions = np.broadcast_to(condition, (count,) + condition.shape).copy()
     conditions[..., -1] = spot_shocks
     normalized_conditions = torch.as_tensor(
@@ -970,18 +984,12 @@ def _correlation_matrix_rmse(
 
 def _historical_scenario_indices(available: int, *, requested: int) -> np.ndarray:
     """Return a deterministic subset of the requested distinct history rows."""
-    if (
-        isinstance(available, bool)
-        or not isinstance(available, int)
-        or available < 1
-    ):
+    if isinstance(available, bool) or not isinstance(available, int) or available < 1:
         raise ValueError("historical scenario history must be a positive integer")
-    if (
-        isinstance(requested, bool)
-        or not isinstance(requested, int)
-        or requested < 1
-    ):
-        raise ValueError("requested historical scenario count must be a positive integer")
+    if isinstance(requested, bool) or not isinstance(requested, int) or requested < 1:
+        raise ValueError(
+            "requested historical scenario count must be a positive integer"
+        )
     if requested > available:
         raise ValueError(
             f"sampling.model_samples={requested} requires at least {requested} "
@@ -1031,7 +1039,11 @@ def _experiment_features(
     garch: GARCH11 | None = None,
 ) -> tuple[VGSIFeatures, VGSIFeatures]:
     """Return full shocks and the IV-change target with observable conditions."""
-    if volatility_method == "bipower_variation" and ewma_decay == 0.94 and garch is None:
+    if (
+        volatility_method == "bipower_variation"
+        and ewma_decay == 0.94
+        and garch is None
+    ):
         raw = make_features(path, rv_windows)
     else:
         raw = make_features(
@@ -1057,16 +1069,12 @@ def _proxy_hidden_iv(shocks: np.ndarray, proxy_asset: int) -> np.ndarray:
     return values
 
 
-def _validate_historical_shocks(
-    values: np.ndarray, *, label: str, proxy: str
-) -> None:
+def _validate_historical_shocks(values: np.ndarray, *, label: str, proxy: str) -> None:
     """Fail when observable spots or any post-proxy IV shock is unresolved."""
     if np.any(~np.isfinite(values[..., -1])):
         raise ValueError(f"observable {label} spot returns must be finite for {proxy}")
     if np.any(~np.isfinite(values[..., :-1])):
-        raise ValueError(
-            f"{label} contains unresolved non-proxy IV shocks for {proxy}"
-        )
+        raise ValueError(f"{label} contains unresolved non-proxy IV shocks for {proxy}")
 
 
 @dataclass(frozen=True)
@@ -1106,7 +1114,7 @@ def _create_run_directory(output_directory: str | Path, calibration_run: str) ->
     """Create and return a unique UTC-timestamped calibration run directory."""
     calibration = Path(output_directory) / calibration_run
     calibration.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S_%fZ")
     for duplicate in range(1000):
         suffix = "" if duplicate == 0 else f"_{duplicate:03d}"
         output = calibration / f"{timestamp}{suffix}"
@@ -1269,9 +1277,7 @@ def run_experiment(
         # HS/FHS need no validation set: PCA, filter calibration and the filter
         # state use every transition in the training archive.
         training_archive_shocks = path_shocks(training_path)
-        if config["challengers"]["pca"]["n_components"] >= len(
-            training_archive_shocks
-        ):
+        if config["challengers"]["pca"]["n_components"] >= len(training_archive_shocks):
             raise ValueError(
                 "challengers.pca.n_components must be smaller than the training "
                 "archive size"
@@ -1324,9 +1330,7 @@ def run_experiment(
             len(data.loaders["train"]),
             config["hvae"]["volatility_condition"],
         )
-        model = _fit_model(
-            file, features, data, config, layout.training, seed, retrain
-        )
+        model = _fit_model(file, features, data, config, layout.training, seed, retrain)
         hvae_checkpoint = layout.training / f"{file.stem}.pt"
         hvae_checkpoint_hash = _file_sha256(hvae_checkpoint)
         cascade_data = None
@@ -1554,9 +1558,7 @@ def run_experiment(
                 model_sample_count,
             )
         elif config["var_spot_law"] == "vgsi_innovation_transport":
-            transported_spots = transport_vgsi_spot_scenarios(
-                path, origin=local_origin
-            )
+            transported_spots = transport_vgsi_spot_scenarios(path, origin=local_origin)
             if transported_spots.shape != canonical_fhs_spots.shape:
                 raise RuntimeError(
                     "transported VGSI spots must align with the complete testing history"
@@ -1601,9 +1603,7 @@ def run_experiment(
             direct_oracle_spot_returns[: sampling["oracle_samples"]]
         )
         base["spot_law"] = config["var_spot_law"]
-        base["independent_dgp_spot_law"] = config[
-            "independent_dgp_spot_law"
-        ]
+        base["independent_dgp_spot_law"] = config["independent_dgp_spot_law"]
         if experiment == "var":
             oracle_spot_source = (
                 config["var_spot_law"]
@@ -1616,9 +1616,7 @@ def run_experiment(
                 else direct_oracle_spot_hash
             )
             oracle_scenario_count = (
-                model_sample_count
-                if common_spot_mode
-                else sampling["oracle_samples"]
+                model_sample_count if common_spot_mode else sampling["oracle_samples"]
             )
             for component in ("total", "iv_related"):
                 base[f"{component}_oracle_spot_source"] = oracle_spot_source
@@ -1688,16 +1686,12 @@ def run_experiment(
             if common_spot_mode and not np.allclose(
                 shocks["CONTROL"][..., -1], target_spots, rtol=0.0, atol=1e-14
             ):
-                raise RuntimeError(
-                    "CONTROL must use the common transported spot rows"
-                )
+                raise RuntimeError("CONTROL must use the common transported spot rows")
             if common_spot_mode:
                 shocks["CONTROL"][..., -1] = target_spots
                 # Hash the canonical conditioning rows, avoiding exp/log round-trip
                 # differences in the continuation's reconstructed absolute spots.
-                control_provenance["control_spot_sha256"] = base[
-                    "common_spot_sha256"
-                ]
+                control_provenance["control_spot_sha256"] = base["common_spot_sha256"]
             base.update(control_provenance)
         log.info(
             "Scenario draws ready (%.1fs); %s",
@@ -1722,12 +1716,8 @@ def run_experiment(
                     state_seed=_seed(seed, origin, 11),
                 )
                 reference_count = benchmark_count = model_sample_count
-                reference_spot_source = benchmark_spot_source = config[
-                    "var_spot_law"
-                ]
-                reference_spot_hash = benchmark_spot_hash = base[
-                    "common_spot_sha256"
-                ]
+                reference_spot_source = benchmark_spot_source = config["var_spot_law"]
+                reference_spot_hash = benchmark_spot_hash = base["common_spot_sha256"]
             else:
                 reference_continuation = continuation
                 benchmark = oracle_continuation(
@@ -1813,16 +1803,12 @@ def run_experiment(
         else:
             current_iv = observable_current_iv(path, local_origin)
             oracle_continuation_sample = (
-                common_reference_continuation
-                if common_spot_mode
-                else continuation
+                common_reference_continuation if common_spot_mode else continuation
             )
             if oracle_continuation_sample is None:
                 raise RuntimeError("VaR oracle continuation was not constructed")
             oracle_count = (
-                model_sample_count
-                if common_spot_mode
-                else sampling["oracle_samples"]
+                model_sample_count if common_spot_mode else sampling["oracle_samples"]
             )
             oracle_surfaces = oracle_surface_scenarios(
                 path,
@@ -1937,7 +1923,7 @@ def summarize_results(frame: pd.DataFrame, experiment: str) -> pd.DataFrame:
     if experiment == "wasserstein":
         keys += ["distribution" if "distribution" in frame else "asset", "method"]
     else:
-        keys += (["pnl_component"] if "pnl_component" in frame else [])
+        keys += ["pnl_component"] if "pnl_component" in frame else []
         keys += (["portfolio"] if "portfolio" in frame else []) + [
             "method",
             "confidence",
@@ -2191,17 +2177,13 @@ def _var_rows(
             ),
             "iv_related": oracle_total_values - oracle_frozen_iv_values,
         }
-        reference_losses = {
-            component: -pnl for component, pnl in reference_pnl.items()
-        }
+        reference_losses = {component: -pnl for component, pnl in reference_pnl.items()}
         reference = {
             component: value_at_risk(pnl, levels)
             for component, pnl in reference_pnl.items()
         }
         controlled_spot_surfaces = {
-            name: spots
-            for name, (spots, _) in surfaces.items()
-            if name != "CONTROL"
+            name: spots for name, (spots, _) in surfaces.items() if name != "CONTROL"
         }
         if controlled_spot_surfaces:
             common_spots = next(iter(controlled_spot_surfaces.values()))
@@ -2221,9 +2203,7 @@ def _var_rows(
                         "CONTROL and estimated methods must share spot scenarios "
                         "in common mode"
                     )
-                if not np.allclose(
-                    oracle_spots, common_spots, rtol=0.0, atol=1e-12
-                ):
+                if not np.allclose(oracle_spots, common_spots, rtol=0.0, atol=1e-12):
                     raise ValueError(
                         "the VaR oracle and methods must share spot scenarios"
                     )
@@ -2239,9 +2219,7 @@ def _var_rows(
                 dividends=_dividends(path),
                 bounds=config["portfolio"]["bounds"],
             )
-            frozen_iv = np.broadcast_to(
-                baseline_iv, (len(spots),) + baseline_iv.shape
-            )
+            frozen_iv = np.broadcast_to(baseline_iv, (len(spots),) + baseline_iv.shape)
             frozen_iv_values = surface_portfolio_values(
                 portfolio,
                 spots,
@@ -2280,9 +2258,7 @@ def _var_rows(
                             estimated_quantile_loss=quantile_loss(
                                 losses, float(prediction), float(confidence)
                             ),
-                            exceedance_rate=exceedance_rate(
-                                losses, float(prediction)
-                            ),
+                            exceedance_rate=exceedance_rate(losses, float(prediction)),
                             error=float(prediction - truth),
                             absolute_error=float(abs(prediction - truth)),
                             initial_spot=NORMALIZED_SPOT,
@@ -2397,26 +2373,26 @@ _DISTRIBUTION_METHOD_LABELS = {
     "dgp": "DGP",
 }
 _VAR_PORTFOLIO_PATTERNS = (
-    (re.compile(r"delta_hedged_atm_straddle_sn_(\d+)"), "SN{} ATM\nstraddle"),
+    (re.compile(r"delta_hedged_atm_straddle_sn_(\d+)"), "SN{} 6M ATM\nstraddle"),
     (
         re.compile(r"vega_matched_risk_reversal_sn_(\d+)"),
-        "SN{} x = ±0.40\nrisk reversal",
+        "SN{} 1Y x = ±0.40\nrisk reversal",
     ),
     (
         re.compile(r"vega_matched_volatility_butterfly_sn_(\d+)"),
-        "SN{} x = ±0.40\nbutterfly",
+        "SN{} 1Y x = ±0.40\nbutterfly",
     ),
     (
-        re.compile(r"vega_matched_straddle_calendar_sn_(\d+)"),
-        "SN{} 1M x 1Y\ncalendar",
+        re.compile(r"delta_gamma_vega_hedged_short_put_sn_(\d+)"),
+        "SN{} 6M 25Δ short put\nΔ-Γ-vega hedged",
     ),
     (
         re.compile(r"vega_matched_straddle_sn_(\d+)_vs_index"),
-        "SN{}-index\nstraddle spread",
+        "SN{}-index 6M\nstraddle spread",
     ),
     (
         re.compile(r"vega_matched_straddle_sn_(\d+)_vs_sn_(\d+)"),
-        "SN{}-SN{}\nstraddle spread",
+        "SN{}-SN{} 6M\nstraddle spread",
     ),
 )
 _VAR_COMPONENT_LABELS = {
@@ -2438,10 +2414,7 @@ def _var_log_ratio(frame: pd.DataFrame) -> pd.Series:
     oracle = pd.to_numeric(frame["oracle_var"], errors="coerce")
     estimate = pd.to_numeric(frame["estimated_var"], errors="coerce")
     valid = (
-        np.isfinite(oracle)
-        & np.isfinite(estimate)
-        & oracle.gt(0.0)
-        & estimate.gt(0.0)
+        np.isfinite(oracle) & np.isfinite(estimate) & oracle.gt(0.0) & estimate.gt(0.0)
     )
     log_ratio = pd.Series(np.nan, index=frame.index, dtype=float)
     log_ratio.loc[valid] = np.log(estimate.loc[valid]) - np.log(oracle.loc[valid])
@@ -2488,9 +2461,7 @@ def _var_log_error_interval(
     values = np.asarray(log_errors, dtype=float)
     if values.ndim != 1 or values.size == 0 or not np.isfinite(values).all():
         raise ValueError("log_errors must be a nonempty finite vector")
-    low, high = np.quantile(
-        values, _VAR_ERROR_PERCENTILES, method="linear"
-    )
+    low, high = np.quantile(values, _VAR_ERROR_PERCENTILES, method="linear")
     return float(values.mean()), float(low), float(high)
 
 
@@ -2528,9 +2499,7 @@ def _distribution_methods(methods: Sequence[str]) -> list[str]:
     return ordered + sorted(present.difference(_DISTRIBUTION_METHOD_ORDER))
 
 
-def _var_portfolios_equivalent(
-    frame: pd.DataFrame, first: str, second: str
-) -> bool:
+def _var_portfolios_equivalent(frame: pd.DataFrame, first: str, second: str) -> bool:
     """Return whether two portfolios have the same matched VaR observations."""
     keys = [
         column
@@ -2803,9 +2772,7 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> pd.DataFrame
                 }
             )
         all_records.extend(records)
-        measures = pd.DataFrame.from_records(records).set_index(
-            ["method", "portfolio"]
-        )
+        measures = pd.DataFrame.from_records(records).set_index(["method", "portfolio"])
         portfolio_columns = [key for key, _ in portfolios]
         expected_index = pd.MultiIndex.from_product(
             [methods, portfolio_columns], names=["method", "portfolio"]
@@ -2813,7 +2780,7 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> pd.DataFrame
         if not expected_index.difference(measures.index).empty:
             raise ValueError("VaR measures require every model for every portfolio")
 
-        short_labels = ("STR", "RR", "FLY", "CS", "SN-IDX", "SN-SN")
+        short_labels = ("STR", "RR", "FLY", "PUT", "SN-IDX", "SN-SN")
         portfolio_labels = []
         for portfolio, name in portfolios:
             short_label = next(
@@ -2882,9 +2849,7 @@ def _write_var_measure_tables(frame: pd.DataFrame, output: Path) -> pd.DataFrame
                 objective = np.abs(values) if is_bias else values
                 finite = np.isfinite(objective)
                 eligible = finite & ranking_eligible
-                best = (
-                    float(np.min(objective[eligible])) if np.any(eligible) else None
-                )
+                best = float(np.min(objective[eligible])) if np.any(eligible) else None
                 cells = []
                 for method, value, comparison in zip(
                     methods, values, objective, strict=True
@@ -3010,9 +2975,7 @@ def _plot_var_ratios(frame: pd.DataFrame, output: Path) -> None:
                         key = (portfolio, method)
                         if key not in summaries:
                             continue
-                        label, color, marker = _var_method_style(
-                            method, method_index
-                        )
+                        label, color, marker = _var_method_style(method, method_index)
                         log_errors = path_log_errors[key]
                         y = method_y[method]
                         point_y = np.full(len(log_errors), y, dtype=float)
@@ -3118,16 +3081,12 @@ def _plot_var_ratios(frame: pd.DataFrame, output: Path) -> None:
                     "bars: empirical path 10th--90th percentiles",
                     y=0.015,
                 )
-                figure.tight_layout(
-                    rect=(0.015, 0.055, 0.995, 0.91), w_pad=0.8
-                )
+                figure.tight_layout(rect=(0.015, 0.055, 0.995, 0.91), w_pad=0.8)
                 confidence_label = f"{confidence:.0%}".removesuffix("%")
                 stem = output / (
                     f"var_{component}_{confidence_label}_estimated_true_ratio"
                 )
-                figure.savefig(
-                    stem.with_suffix(".png"), dpi=400, bbox_inches="tight"
-                )
+                figure.savefig(stem.with_suffix(".png"), dpi=400, bbox_inches="tight")
                 figure.savefig(stem.with_suffix(".pdf"), bbox_inches="tight")
                 plt.close(figure)
 
@@ -3203,6 +3162,8 @@ def _plot_results(frame: pd.DataFrame, output: Path, experiment: str) -> None:
         figure.tight_layout()
         figure.savefig(output / f"{filename}.png", dpi=150)
         plt.close(figure)
+
+
 def parse_arguments(
     parser: argparse.ArgumentParser,
     argv: Sequence[str] | None = None,
